@@ -1,0 +1,239 @@
+#include "vision_encoder.hpp"
+
+#include "ggml-backend.h"
+#include "mtmd-helper.h"
+#include "mtmd-image.h"
+#include "mtmd-model.h"
+#include "mtmd-subcontext.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+
+namespace mge {
+
+namespace {
+
+inline uint16_t float_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline uint64_t parse_hex64(const std::string& hex, size_t off) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < 16 && off + i < hex.size(); ++i) {
+        char c = hex[off + i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<uint64_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<uint64_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= static_cast<uint64_t>(c - 'A' + 10);
+    }
+    return v;
+}
+
+inline int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+}
+
+struct VisionEncoder::Impl {
+    mtmd_models models;
+    std::unique_ptr<mtmd_backends> backends;
+    std::unique_ptr<mtmd_subcontext> subctx;
+    std::unique_ptr<mtmd_image_preprocessor_muse_glimmer> preproc;
+    int hidden_size = 6656;
+};
+
+VisionEncoder::VisionEncoder(
+    const std::string& mmproj_path,
+    int n_threads,
+    int image_max_tokens
+)
+    : impl_(std::make_unique<Impl>()),
+      n_threads_(std::max(1, n_threads)) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        throw std::runtime_error("VisionEncoder: GGML CPU backend device unavailable");
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(cpu_dev);
+
+    mtmd_model_params mp{};
+    mp.image_max_tokens = image_max_tokens;
+    impl_->models = mtmd_model_load(mmproj_path.c_str(), mp, buft);
+    if (!impl_->models.v) {
+        throw std::runtime_error("VisionEncoder: no vision model in " + mmproj_path);
+    }
+    const auto proj = impl_->models.v->proj_type;
+    if (proj != PROJECTOR_TYPE_MUSE_GLIMMER_1_5 && proj != PROJECTOR_TYPE_MUSE_GLIMMER) {
+        throw std::runtime_error("VisionEncoder: unexpected projector type " + std::to_string(static_cast<int>(proj)));
+    }
+    impl_->hidden_size = impl_->models.v->n_mmproj_embd();
+    if (impl_->hidden_size != 6656) {
+        throw std::runtime_error("VisionEncoder: expected n_mmproj_embd=6656 got " + std::to_string(impl_->hidden_size));
+    }
+
+    impl_->backends = std::make_unique<mtmd_backends>(
+        nullptr, n_threads_, impl_->models.v->max_nodes, nullptr, nullptr);
+    mtmd_subctx_params sp{};
+    sp.flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
+    sp.warmup = false;
+    impl_->subctx = std::make_unique<mtmd_subcontext>(*impl_->models.v, *impl_->backends, sp);
+    impl_->preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(impl_->models.v.get());
+
+    std::printf("[Vision] Loaded CPU-only mmproj=%s (proj=%d, hidden=%d, max_tokens=%d, threads=%d)\n",
+                mmproj_path.c_str(), static_cast<int>(proj), impl_->hidden_size, image_max_tokens, n_threads_);
+    std::fflush(stdout);
+}
+
+VisionEncoder::~VisionEncoder() = default;
+
+EncodedImage VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len) {
+    if (!data || len == 0) {
+        throw std::runtime_error("VisionEncoder: empty image buffer");
+    }
+    auto t0 = std::chrono::high_resolution_clock::now();
+
+    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    mtmd_helper_bitmap_wrapper wrap = mtmd_helper_bitmap_init_from_buf(nullptr, data, len, false, opt);
+    if (!wrap.bitmap) {
+        throw std::runtime_error("VisionEncoder: failed to decode image buffer (supported: png/jpg/gif/bmp/tga/pnm)");
+    }
+    std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bmp_guard(wrap.bitmap, &mtmd_bitmap_free);
+
+    EncodedImage res;
+    res.hidden_size = impl_->hidden_size;
+    res.orig_w = static_cast<int>(mtmd_bitmap_get_nx(bmp_guard.get()));
+    res.orig_h = static_cast<int>(mtmd_bitmap_get_ny(bmp_guard.get()));
+    if (const char* id = mtmd_bitmap_get_id(bmp_guard.get())) {
+        res.sha256_hex = id;
+    }
+    if (res.sha256_hex.size() >= 64) {
+        res.digest_lo = parse_hex64(res.sha256_hex, 0) ^ parse_hex64(res.sha256_hex, 32);
+        res.digest_hi = parse_hex64(res.sha256_hex, 16) ^ parse_hex64(res.sha256_hex, 48);
+    } else {
+        uint64_t h0 = 14695981039346656037ull, h1 = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < len; ++i) {
+            h0 = (h0 ^ data[i]) * 1099511628211ull;
+            h1 = (h1 ^ (data[i] + 0x9e3779b9u)) * 14029467366897019727ull;
+        }
+        res.digest_lo = h0;
+        res.digest_hi = h1;
+    }
+
+    mtmd_image_u8 img_u8;
+    img_u8.set_size({res.orig_w, res.orig_h}, false);
+    const unsigned char* bmp_data = mtmd_bitmap_get_data(bmp_guard.get());
+    const size_t bmp_bytes = static_cast<size_t>(res.orig_w) * res.orig_h * 3;
+    std::vector<uint8_t> rgb_vec(bmp_data, bmp_data + bmp_bytes);
+    img_u8.cpy_buf(rgb_vec);
+    bmp_guard.reset();
+
+    mtmd_image_preproc_out preproc_out = impl_->preproc->preprocess(img_u8);
+    if (preproc_out.entries.empty()) {
+        throw std::runtime_error("VisionEncoder: preprocessor produced 0 entries");
+    }
+    res.preproc_w = preproc_out.entries[0].nx();
+    res.preproc_h = preproc_out.entries[0].ny();
+
+    mtmd_image_f32_batch batch;
+    batch.is_audio = false;
+    batch.is_video = false;
+    batch.entries = std::move(preproc_out.entries);
+    res.n_tokens = impl_->models.v->n_output_tokens(&batch.entries[0], false);
+
+    const size_t expected = static_cast<size_t>(res.n_tokens) * res.hidden_size;
+    std::vector<float> out_f32(expected);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!impl_->subctx->encode_batch(n_threads_, &batch, out_f32)) {
+            throw std::runtime_error("VisionEncoder: mtmd_subcontext::encode_batch failed");
+        }
+    }
+
+    if (out_f32.size() != expected) {
+        throw std::runtime_error("VisionEncoder: output size mismatch expected=" + std::to_string(expected) +
+                                 " got=" + std::to_string(out_f32.size()));
+    }
+
+    res.embd_bf16.resize(expected);
+    double sum_pre_rms = 0.0;
+    double sum_post_rms = 0.0;
+    constexpr float kEps = 1e-5f;
+    for (int t = 0; t < res.n_tokens; ++t) {
+        const float* row = out_f32.data() + static_cast<size_t>(t) * res.hidden_size;
+        uint16_t* dst = res.embd_bf16.data() + static_cast<size_t>(t) * res.hidden_size;
+        double sq = 0.0;
+        for (int c = 0; c < res.hidden_size; ++c) {
+            float v = row[c];
+            if (!std::isfinite(v)) {
+                throw std::runtime_error("VisionEncoder: non-finite embedding value produced");
+            }
+            sq += static_cast<double>(v) * static_cast<double>(v);
+            dst[c] = float_to_bf16_rne(v);
+        }
+        double mean_sq = sq / static_cast<double>(res.hidden_size);
+        double inv_rms = 1.0 / std::sqrt(mean_sq + static_cast<double>(kEps));
+        sum_pre_rms += std::sqrt(mean_sq);
+        sum_post_rms += std::sqrt(mean_sq * inv_rms * inv_rms);
+    }
+    res.pre_norm_rms = static_cast<float>(sum_pre_rms / std::max(1, res.n_tokens));
+    res.post_norm_rms = static_cast<float>(sum_post_rms / std::max(1, res.n_tokens));
+    if (std::fabs(res.post_norm_rms - 1.0f) > 1e-2f) {
+        throw std::runtime_error("VisionEncoder: post-embed_norm RMS sanity check failed: " +
+                                 std::to_string(res.post_norm_rms));
+    }
+
+    auto t1 = std::chrono::high_resolution_clock::now();
+    res.encode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return res;
+}
+
+std::vector<uint8_t> VisionEncoder::decode_base64_image_uri(std::string_view uri) {
+    std::string_view b64 = uri;
+    if (b64.starts_with("data:")) {
+        size_t comma = b64.find(',');
+        if (comma == std::string_view::npos) {
+            throw std::runtime_error("Invalid data URI: missing comma");
+        }
+        std::string_view meta = b64.substr(0, comma);
+        if (meta.find(";base64") == std::string_view::npos) {
+            throw std::runtime_error("Invalid data URI: only base64 encoding is supported");
+        }
+        b64 = b64.substr(comma + 1);
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve((b64.size() * 3) / 4);
+    int val = 0;
+    int bits = -8;
+    for (unsigned char c : b64) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') break;
+        int d = b64_val(c);
+        if (d < 0) throw std::runtime_error("Invalid base64 character in image URI");
+        val = (val << 6) + d;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+}
