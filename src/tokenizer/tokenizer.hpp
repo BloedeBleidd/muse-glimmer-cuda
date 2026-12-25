@@ -88,6 +88,12 @@ private:
     std::unordered_map<std::string, int32_t, TransparentStringHash, std::equal_to<>> special_to_id_;
     std::unordered_map<std::string, int32_t, TransparentStringHash, std::equal_to<>> vocab_to_id_;
     std::vector<std::string> id_to_bytes_;
+    struct RawVocabSlot {
+        std::string_view key;
+        int32_t id = -1;
+    };
+    std::vector<RawVocabSlot> raw_vocab_slots_;
+    size_t raw_vocab_mask_ = 0;
     std::unordered_map<uint64_t, MergeInfo> merges_;
     std::string byte_to_utf8_[256];
     int32_t byte_to_id_[256]{};
@@ -97,8 +103,11 @@ private:
     bool ignore_merges_ = true;
 
     void* re_code_ = nullptr;
+    bool re_jit_ok_ = false;
 
     void init_byte_level_tables();
+    void build_raw_vocab_map();
+    int32_t find_raw_vocab(std::string_view raw) const noexcept;
     void encode_plain_span(std::string_view span, std::vector<int32_t>& out) const;
     void bpe_encode_piece(std::string_view byte_level_piece, std::string_view raw_piece, std::vector<int32_t>& out) const;
     std::string decode_byte_level_to_raw(std::string_view bl) const;

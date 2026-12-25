@@ -512,7 +512,60 @@ Tokenizer::Tokenizer(const std::string& tokenizer_json_path) {
         throw std::runtime_error(std::string("PCRE2 compile failed: ") + reinterpret_cast<const char*>(msg));
     }
     pcre2_jit_compile(re, PCRE2_JIT_COMPLETE);
+    PCRE2_SIZE jit_sz = 0;
+    re_jit_ok_ = (pcre2_pattern_info(re, PCRE2_INFO_JITSIZE, &jit_sz) == 0 && jit_sz > 0);
     re_code_ = re;
+    build_raw_vocab_map();
+}
+
+void Tokenizer::build_raw_vocab_map() {
+    size_t cap = 1024;
+    const size_t need = id_to_bytes_.size() * 2 + 16;
+    while (cap < need) cap <<= 1;
+    raw_vocab_slots_.assign(cap, RawVocabSlot{});
+    raw_vocab_mask_ = cap - 1;
+    auto hash_sv = [](std::string_view sv) noexcept -> size_t {
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : sv) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        return static_cast<size_t>(h);
+    };
+    for (int32_t id = 0; id < static_cast<int32_t>(id_to_bytes_.size()); ++id) {
+        const std::string_view key = id_to_bytes_[id];
+        if (key.empty()) continue;
+        size_t slot = hash_sv(key) & raw_vocab_mask_;
+        while (raw_vocab_slots_[slot].id >= 0) {
+            if (raw_vocab_slots_[slot].key == key) break;
+            slot = (slot + 1) & raw_vocab_mask_;
+        }
+        if (raw_vocab_slots_[slot].id < 0) {
+            raw_vocab_slots_[slot] = RawVocabSlot{key, id};
+        }
+    }
+}
+
+int32_t Tokenizer::find_raw_vocab(std::string_view raw) const noexcept {
+    if (raw_vocab_slots_.empty() || raw.empty()) return -1;
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : raw) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    size_t slot = static_cast<size_t>(h) & raw_vocab_mask_;
+    while (true) {
+        const RawVocabSlot& s = raw_vocab_slots_[slot];
+        if (s.id < 0) return -1;
+        if (s.key == raw) return s.id;
+        slot = (slot + 1) & raw_vocab_mask_;
+    }
 }
 
 Tokenizer::~Tokenizer() {
@@ -630,6 +683,21 @@ void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& o
     if (span.empty()) return;
     auto* re = static_cast<pcre2_code*>(re_code_);
     pcre2_match_data* md = pcre2_match_data_create_from_pattern(re, nullptr);
+    pcre2_match_context* mctx = nullptr;
+    if (re_jit_ok_) {
+        struct JitStackHolder {
+            pcre2_jit_stack* stack = nullptr;
+            JitStackHolder() : stack(pcre2_jit_stack_create(32 * 1024, 1024 * 1024, nullptr)) {}
+            ~JitStackHolder() {
+                if (stack) pcre2_jit_stack_free(stack);
+            }
+        };
+        thread_local JitStackHolder tl_stack;
+        mctx = pcre2_match_context_create(nullptr);
+        if (mctx && tl_stack.stack) {
+            pcre2_jit_stack_assign(mctx, nullptr, tl_stack.stack);
+        }
+    }
     PCRE2_SIZE start = 0;
     const PCRE2_SIZE total = span.size();
     auto subject = reinterpret_cast<PCRE2_SPTR>(span.data());
@@ -637,15 +705,27 @@ void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& o
 
     std::string bl;
     bl.reserve(64);
+    auto emit_piece = [&](std::string_view piece) {
+        if (ignore_merges_) {
+            const int32_t hit = find_raw_vocab(piece);
+            if (hit >= 0) {
+                out.push_back(hit);
+                return;
+            }
+        }
+        encode_raw_to_byte_level_into(piece, bl);
+        bpe_encode_piece(bl, piece, out);
+    };
     while (start < total) {
-        int rc = pcre2_match(re, subject, total, start, match_opts, md, nullptr);
+        int rc = (re_jit_ok_ && mctx)
+            ? pcre2_jit_match(re, subject, total, start, match_opts, md, mctx)
+            : pcre2_match(re, subject, total, start, match_opts, md, nullptr);
         if (rc == PCRE2_ERROR_NOMATCH) {
-            std::string_view tail = span.substr(start);
-            encode_raw_to_byte_level_into(tail, bl);
-            bpe_encode_piece(bl, tail, out);
+            emit_piece(span.substr(start));
             break;
         }
         if (rc < 0) {
+            if (mctx) pcre2_match_context_free(mctx);
             pcre2_match_data_free(md);
             throw std::runtime_error("PCRE2 match error: " + std::to_string(rc));
         }
@@ -653,14 +733,10 @@ void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& o
         PCRE2_SIZE ms = ovec[0];
         PCRE2_SIZE me = ovec[1];
         if (ms > start) {
-            std::string_view gap = span.substr(start, ms - start);
-            encode_raw_to_byte_level_into(gap, bl);
-            bpe_encode_piece(bl, gap, out);
+            emit_piece(span.substr(start, ms - start));
         }
         if (me > ms) {
-            std::string_view piece = span.substr(ms, me - ms);
-            encode_raw_to_byte_level_into(piece, bl);
-            bpe_encode_piece(bl, piece, out);
+            emit_piece(span.substr(ms, me - ms));
         }
         if (me == start) {
             size_t adv = utf8_lead_len(static_cast<unsigned char>(span[start]));
@@ -669,6 +745,7 @@ void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& o
             start = me;
         }
     }
+    if (mctx) pcre2_match_context_free(mctx);
     pcre2_match_data_free(md);
 }
 

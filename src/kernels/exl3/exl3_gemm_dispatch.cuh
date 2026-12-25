@@ -33,6 +33,7 @@ void exl3_init(int device = 0);
  * @param svh Output Hadamard scaling vector `[n]`.
  * @param locks Device lock/slot buffer sized by `exl3_locks_bytes()`.
  * @param stream CUDA stream for launch.
+ * @param pre_rotated If true and supported (`c_fp32`, `m <= 16`, shapes `1..4`), assumes `A` is already Hadamard-rotated with `suh` and skips the prologue and initial grid sync.
  * @return Selected shape table index (1..4, 5, or 8).
  */
 int exl3_gemm_launch(
@@ -49,7 +50,8 @@ int exl3_gemm_launch(
     half* A_had,
     const half* svh,
     int* locks,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool pre_rotated = false
 );
 
 /**
@@ -73,6 +75,7 @@ int exl3_gemm_launch(
  * @param num_had_src Number of distinct input Hadamard sources in sliced mode.
  * @param locks Device lock/slot buffer sized by `exl3_locks_bytes()`.
  * @param stream CUDA stream for launch.
+ * @param pre_rotated If true and supported (`bszm_out <= grid_z`, `m <= 16`, shapes `1..4`), assumes `A_had` is already Hadamard-rotated and skips input rotation and prologue barriers.
  * @return Selected shape table index (1..4, 5, or 8).
  */
 int exl3_mgemm_f16_launch(
@@ -94,7 +97,8 @@ int exl3_mgemm_f16_launch(
     const int* had_src_list,
     int num_had_src,
     int* locks,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool pre_rotated = false
 );
 
 using Exl3GemmFn = void (*)(
@@ -136,8 +140,60 @@ extern Exl3GemmFn g_exl3_k5_cb2_f32[9];
 extern Exl3GemmFn g_exl3_k6_cb2_f16[9];
 extern Exl3GemmFn g_exl3_k6_cb2_f32[9];
 
+extern Exl3GemmFn g_exl3_h3_cb2_f32_prerot[9];
+extern Exl3GemmFn g_exl3_k4_cb2_f32_prerot[9];
+extern Exl3GemmFn g_exl3_k5_cb2_f32_prerot[9];
+extern Exl3GemmFn g_exl3_k6_cb2_f32_prerot[9];
+
 extern Exl3MgmFn g_exl3_mgemm_h3_cb2_f16[9];
 extern Exl3MgmFn g_exl3_mgemm_k4_cb2_f16[9];
 extern Exl3MgmFn g_exl3_mgemm_k5_cb2_f16[9];
+
+extern Exl3MgmFn g_exl3_mgemm_h3_cb2_f16_prerot[9];
+extern Exl3MgmFn g_exl3_mgemm_k4_cb2_f16_prerot[9];
+extern Exl3MgmFn g_exl3_mgemm_k5_cb2_f16_prerot[9];
+
+using Exl3H3MlpFn = void (*)(
+    const half* __restrict__,
+    const uint16_t* __restrict__,
+    const uint16_t* __restrict__,
+    half* __restrict__,
+    half* __restrict__,
+    int, int, int,
+    int* __restrict__
+);
+
+extern Exl3H3MlpFn g_exl3_mgemm_h3_mlp_fn;
+extern Exl3GemmFn g_exl3_k4_fast_prerot_fn;
+extern Exl3MgmFn g_exl3_mgemm_k4_fast_prerot_fn;
+extern Exl3GemmFn g_exl3_k5_fast_prerot_fn;
+extern Exl3MgmFn g_exl3_mgemm_k5_fast_prerot_fn;
+extern Exl3GemmFn g_exl3_k6_lm_prerot_fn;
+
+/**
+ * @brief Launches dual-matrix 3.5 bpw EXL3 MLP gate+up using pre-rotated inputs without output Hadamard (`occ = 2`).
+ * @param A_had Concatenated pre-rotated FP16 inputs `[2, m, k]`.
+ * @param B0 Gate trellis weights.
+ * @param B1 Up trellis weights.
+ * @param C0 Unrotated FP16 gate output `[m, n]`.
+ * @param C1 Unrotated FP16 up output `[m, n]`.
+ * @param m Number of rows (`1..16`).
+ * @param k Input width (multiple of 16).
+ * @param n Output width (multiple of 512).
+ * @param locks Device lock/slot buffer sized by `exl3_locks_bytes()`.
+ * @param stream CUDA stream for launch.
+ */
+void exl3_mgemm_h3_mlp_launch(
+    const half* A_had,
+    const uint16_t* B0,
+    const uint16_t* B1,
+    half* C0,
+    half* C1,
+    int m,
+    int k,
+    int n,
+    int* locks,
+    cudaStream_t stream
+);
 
 }

@@ -169,7 +169,7 @@
   <text x="334" y="710" class="sans" font-size="10.3" fill="#c9d1d9">· Cross-day stable (--current-date none default)</text>
 
   <rect x="334" y="723" width="344" height="19" rx="5" fill="#0d2329" stroke="#1f6f78" stroke-width="0.9"/>
-  <text x="506" y="736" text-anchor="middle" class="mono" font-size="9.1" fill="#76e3ea">L1 VRAM (0 ms)  →  L2 DDR5 (7–69 ms)  →  L3 SSD (56–82 ms)</text>
+  <text x="506" y="736" text-anchor="middle" class="mono" font-size="9.1" fill="#76e3ea">L1 VRAM (0 ms)  →  L2 DDR5 (9–69 ms)  →  L3 SSD (124–129 ms @ 208K)</text>
 
   <line x1="768" y1="112" x2="768" y2="760" stroke="#30363d" stroke-width="2" stroke-dasharray="5 5"/>
   <rect x="716" y="84" width="104" height="24" rx="12" fill="#161b22" stroke="#6e7681" stroke-width="1.2"/>
@@ -193,7 +193,7 @@
   <text x="846" y="102" class="sans" font-size="11" font-weight="700" fill="#7ee787">GPU: RTX 5070 Ti 16 GB GDDR7  ·  sm_120  ·  70 SMs  ·  48 MiB L2</text>
 
   <rect x="846" y="118" width="436" height="22" rx="6" fill="#0d1117" stroke="#2ea043" stroke-width="0.8"/>
-  <text x="1064" y="133" text-anchor="middle" class="mono" font-size="9.6" font-weight="600" fill="#c9d1d9">NVML Peak: 14.78 GiB  ·  Budget: 14.85 GiB  ·  764.7 GB/s D2D  ·  Active Desktop</text>
+  <text x="1064" y="133" text-anchor="middle" class="mono" font-size="9.3" font-weight="600" fill="#c9d1d9">NVML: 14.78 GiB · Budget: 14.85 GiB · 853.8 GB/s RO · 764.7 GB/s D2D</text>
 
   <rect x="846" y="148" width="404" height="218" rx="9" fill="#0f2318" stroke="#2ea043" stroke-width="1.3"/>
   <text x="858" y="166" class="sans" font-size="9.8" font-weight="700" fill="#7ee787">BARE-METAL CUDA sm_120 ENGINE  (No PyTorch / cuBLASLt / ggml-cuda)</text>
@@ -201,18 +201,18 @@
   <rect x="858" y="176" width="186" height="86" rx="7" fill="#0d1117" stroke="#2ea043" stroke-width="1"/>
   <text x="868" y="196" class="sans" font-size="10.8" font-weight="700" fill="#f0f6fc">Prefill</text>
   <rect x="920" y="183" width="114" height="17" rx="8.5" fill="#122b1d" stroke="#3fb950" stroke-width="0.8"/>
-  <text x="977" y="195" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#7ee787">2 717 tok/s @ 16K</text>
+  <text x="977" y="195" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#7ee787">3 013 tok/s @ 15K</text>
   <text x="868" y="216" class="sans" font-size="9.6" fill="#c9d1d9">INT8 Tensor-Core MMA</text>
   <text x="868" y="232" class="mono" font-size="9.1" fill="#8b949e">Int8_L2_26M (&lt;=26 MiB L2)</text>
-  <text x="868" y="248" class="sans" font-size="9.6" fill="#8b949e">Tiled FlashAttention-2</text>
+  <text x="868" y="248" class="sans" font-size="9.3" fill="#8b949e">GQA 16:1 FA2 · FP32 o_acc</text>
 
   <rect x="1052" y="176" width="186" height="86" rx="7" fill="#0d1117" stroke="#8957e5" stroke-width="1"/>
   <text x="1062" y="196" class="sans" font-size="10.8" font-weight="700" fill="#f0f6fc">Decode</text>
-  <rect x="1122" y="183" width="106" height="17" rx="8.5" fill="#23183d" stroke="#a371f7" stroke-width="0.8"/>
-  <text x="1175" y="195" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#d2a8ff">97–130 tok/s</text>
-  <text x="1062" y="216" class="sans" font-size="9.6" fill="#c9d1d9">EXL3 MGEMM (Shapes 5/8)</text>
-  <text x="1062" y="232" class="mono" font-size="9.1" fill="#8b949e">CUDA Graphs (M=16, 2.13×)</text>
-  <text x="1062" y="248" class="sans" font-size="9.6" fill="#8b949e">Split-K FlashDecode</text>
+  <rect x="1116" y="183" width="114" height="17" rx="8.5" fill="#23183d" stroke="#a371f7" stroke-width="0.8"/>
+  <text x="1173" y="195" text-anchor="middle" class="mono" font-size="8.5" font-weight="700" fill="#d2a8ff">106–160 tok/s</text>
+  <text x="1062" y="216" class="sans" font-size="9.5" fill="#c9d1d9">EXL3 occ=2 · H_ACC · had</text>
+  <text x="1062" y="232" class="mono" font-size="8.9" fill="#8b949e">21.2 ms/step (M=16, 6,2,8)</text>
+  <text x="1062" y="248" class="sans" font-size="9.2" fill="#8b949e">3-stg cp.async · FP32 o_acc</text>
 
   <rect x="858" y="274" width="380" height="36" rx="6" fill="#161b22" stroke="#8957e5" stroke-width="1"/>
   <text x="1048" y="295" text-anchor="middle" class="mono" font-size="8.5" font-weight="600" fill="#d2a8ff">52 Layers (39 SWA + 13 Global) → 6-bit lm_head → Softcap + GPU Top-K</text>
@@ -280,5 +280,5 @@
   <circle cx="1266" cy="587" r="3" fill="#8957e5"/>
   <circle cx="1266" cy="646" r="3" fill="#d29922"/>
   <circle cx="1266" cy="702" r="3" fill="#6e7681"/>
-  <text x="1282" y="459" text-anchor="middle" transform="rotate(90 1282 459)" class="mono" font-size="9.5" font-weight="700" fill="#7ee787">INTERNAL GDDR7 BUS  ·  764.7 GB/s D2D</text>
+  <text x="1282" y="459" text-anchor="middle" transform="rotate(90 1282 459)" class="mono" font-size="9.5" font-weight="700" fill="#7ee787">INTERNAL GDDR7 BUS  ·  853.8 GB/s RO / 764.7 D2D</text>
 </svg>

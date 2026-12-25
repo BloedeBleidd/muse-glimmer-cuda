@@ -4,8 +4,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <list>
+#include <memory>
 #include <string>
+#include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
 
@@ -153,9 +156,60 @@ public:
     static size_t swa_snapshot_bytes(int tail_pages);
 
 private:
+    struct RawBuffer {
+        uint8_t* ptr = nullptr;
+        size_t sz = 0;
+
+        RawBuffer() = default;
+        ~RawBuffer() { reset(); }
+        RawBuffer(const RawBuffer&) = delete;
+        RawBuffer& operator=(const RawBuffer&) = delete;
+        RawBuffer(RawBuffer&& o) noexcept : ptr(o.ptr), sz(o.sz) {
+            o.ptr = nullptr;
+            o.sz = 0;
+        }
+        RawBuffer& operator=(RawBuffer&& o) noexcept {
+            if (this != &o) {
+                reset();
+                ptr = o.ptr;
+                sz = o.sz;
+                o.ptr = nullptr;
+                o.sz = 0;
+            }
+            return *this;
+        }
+        void reset() {
+            if (ptr) {
+                std::free(ptr);
+                ptr = nullptr;
+                sz = 0;
+            }
+        }
+        void allocate(size_t n) {
+            if (n == sz && (n == 0 || ptr != nullptr)) return;
+            reset();
+            if (n == 0) return;
+            constexpr size_t kHugePage = size_t(2) * 1024 * 1024;
+            const size_t align = (n >= kHugePage) ? kHugePage : 64;
+            void* p = nullptr;
+            if (posix_memalign(&p, align, n) != 0 || !p) {
+                throw std::bad_alloc();
+            }
+            if (n >= kHugePage) {
+                (void)madvise(p, n, MADV_HUGEPAGE);
+            }
+            ptr = static_cast<uint8_t*>(p);
+            sz = n;
+        }
+        uint8_t* data() noexcept { return ptr; }
+        const uint8_t* data() const noexcept { return ptr; }
+        size_t size() const noexcept { return sz; }
+        bool empty() const noexcept { return sz == 0; }
+    };
+
     struct GlobalBlock {
         Hash128 hash{};
-        std::vector<uint8_t> data;
+        RawBuffer data;
         size_t bytes = 0;
         std::list<Hash128>::iterator lru_it;
     };
@@ -173,8 +227,8 @@ private:
     struct SwaSnapshot {
         SnapKey key{};
         int tail_pages = 0;
-        std::vector<uint8_t> swa_ring;
-        std::vector<uint8_t> tail_global;
+        RawBuffer swa_ring;
+        RawBuffer tail_global;
         size_t bytes = 0;
         std::list<SnapKey>::iterator lru_it;
     };
@@ -229,11 +283,15 @@ private:
     std::unordered_map<SnapKey, DiskSnapEntry, SnapKeyHasher> disk_snapshots_;
     std::list<SnapKey> disk_snap_lru_;
 
+    struct CopyPool;
+    std::unique_ptr<CopyPool> copy_pool_;
+
     uint8_t* dma_buf_[2] = {nullptr, nullptr};
     cudaEvent_t dma_ev_[2] = {nullptr, nullptr};
 
     bool disk_enabled() const { return !disk_dir_.empty() && disk_max_bytes_ > 0; }
     void ensure_dma_buffers();
+    void ensure_copy_pool();
     void init_disk_tier();
     void evict_until_fit(size_t extra_bytes);
     void evict_disk_until_fit(size_t extra_bytes);

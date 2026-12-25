@@ -53,6 +53,38 @@ void rmsnorm_f32_to_f16(
 );
 
 /**
+ * @brief Applies weighted FP32 RMSNorm, optionally writes raw FP16 output, and emits 1, 2, or 4 Hadamard-rotated FP16 inputs.
+ * @param x_f32 Input rows `[m, hidden]` in FP32.
+ * @param w_eff_f32 Pre-adjusted scale weights `[hidden]`.
+ * @param out_f16 Optional raw FP16 output `[m, hidden]` (written if non-null).
+ * @param out_had_f16 Output buffer `[num_suh, m, hidden]` receiving `had128(h * suh_i)`.
+ * @param suh0 First input Hadamard scale vector `[hidden]`.
+ * @param suh1 Optional second input Hadamard scale vector (`num_suh >= 2`).
+ * @param suh2 Optional third input Hadamard scale vector (`num_suh == 4`).
+ * @param suh3 Optional fourth input Hadamard scale vector (`num_suh == 4`).
+ * @param num_suh Number of rotated outputs to emit (`1`, `2`, or `4`).
+ * @param m Number of rows.
+ * @param hidden Hidden dimension width (multiple of 128).
+ * @param eps Variance epsilon.
+ * @param stream CUDA stream for launch.
+ */
+void rmsnorm_f32_to_f16_had(
+    const float* x_f32,
+    const float* w_eff_f32,
+    half* out_f16,
+    half* out_had_f16,
+    const half* suh0,
+    const half* suh1,
+    const half* suh2,
+    const half* suh3,
+    int num_suh,
+    int m,
+    int hidden,
+    float eps,
+    cudaStream_t stream
+);
+
+/**
  * @brief Normalizes `branch_f32` with weighted RMSNorm and accumulates it into `x_f32` in place.
  * @param x_f32 Residual stream `[m, hidden]` updated in place.
  * @param branch_f32 Branch output `[m, hidden]` in FP32.
@@ -99,6 +131,44 @@ void rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
 );
 
 /**
+ * @brief Fuses post-norm residual addition, next RMSNorm, optional raw FP16 write, and 1, 2, or 4 Hadamard-rotated FP16 outputs.
+ * @param x_f32 Residual stream `[m, hidden]` updated in place.
+ * @param branch_f32 Branch output `[m, hidden]` in FP32.
+ * @param w_post_f32 Pre-adjusted post-norm weights `[hidden]`.
+ * @param w_next_f32 Pre-adjusted next-norm weights `[hidden]`.
+ * @param out_next_f16 Optional raw FP16 output `[m, hidden]` (written if non-null).
+ * @param out_had_f16 Output buffer `[num_suh, m, hidden]` receiving `had128(h * suh_i)`.
+ * @param suh0 First input Hadamard scale vector `[hidden]`.
+ * @param suh1 Optional second input Hadamard scale vector (`num_suh >= 2`).
+ * @param suh2 Optional third input Hadamard scale vector (`num_suh == 4`).
+ * @param suh3 Optional fourth input Hadamard scale vector (`num_suh == 4`).
+ * @param num_suh Number of rotated outputs to emit (`1`, `2`, or `4`).
+ * @param m Number of rows.
+ * @param hidden Hidden dimension width (multiple of 128).
+ * @param eps_post Variance epsilon for `branch_f32`.
+ * @param eps_next Variance epsilon for the updated `x_f32`.
+ * @param stream CUDA stream for launch.
+ */
+void rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16(
+    float* x_f32,
+    const float* branch_f32,
+    const float* w_post_f32,
+    const float* w_next_f32,
+    half* out_next_f16,
+    half* out_had_f16,
+    const half* suh0,
+    const half* suh1,
+    const half* suh2,
+    const half* suh3,
+    int num_suh,
+    int m,
+    int hidden,
+    float eps_post,
+    float eps_next,
+    cudaStream_t stream
+);
+
+/**
  * @brief Computes `out = attn_out * sigmoid(gate)` in FP32 and stores FP16 results.
  * @param attn_out_f16 Attention output tensor.
  * @param gate_f16 Gating tensor matching `attn_out_f16` element count.
@@ -127,6 +197,50 @@ void swiglu_f16(
     const half* up_f16,
     half* out_f16,
     int count,
+    cudaStream_t stream
+);
+
+/**
+ * @brief Computes `out_had = had128(silu(gate) * up * suh)` per 128-element block for pre-rotated EXL3 down-proj.
+ * @param gate_f16 MLP gate tensor `[m, width]`.
+ * @param up_f16 MLP up-projection tensor `[m, width]`.
+ * @param suh_f16 Input Hadamard scale vector `[width]`.
+ * @param out_had_f16 Output rotated FP16 tensor `[m, width]`.
+ * @param m Number of rows.
+ * @param width Row width (multiple of 128).
+ * @param stream CUDA stream for launch.
+ */
+void swiglu_had_f16(
+    const half* gate_f16,
+    const half* up_f16,
+    const half* suh_f16,
+    half* out_had_f16,
+    int m,
+    int width,
+    cudaStream_t stream
+);
+
+/**
+ * @brief Fuses output Hadamard+svh for unrotated MLP gate/up, SwiGLU, down suh scaling, and input Hadamard128.
+ * @param gate_raw_f16 Unrotated MLP gate tensor `[m, width]`.
+ * @param up_raw_f16 Unrotated MLP up tensor `[m, width]`.
+ * @param svh_gate_f16 Gate output Hadamard scale vector `[width]`.
+ * @param svh_up_f16 Up output Hadamard scale vector `[width]`.
+ * @param suh_down_f16 Down-projection input Hadamard scale vector `[width]`.
+ * @param out_had_f16 Output rotated FP16 tensor `[m, width]`.
+ * @param m Number of rows.
+ * @param width Row width (multiple of 128).
+ * @param stream CUDA stream for launch.
+ */
+void swiglu_guad_had_f16(
+    const half* gate_raw_f16,
+    const half* up_raw_f16,
+    const half* svh_gate_f16,
+    const half* svh_up_f16,
+    const half* suh_down_f16,
+    half* out_had_f16,
+    int m,
+    int width,
     cudaStream_t stream
 );
 

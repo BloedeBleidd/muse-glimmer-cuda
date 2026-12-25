@@ -37,7 +37,23 @@ __device__ __forceinline__ void rope_sincos_f64(int pos, int pair_idx, const dou
     sincosf(static_cast<float>(angle), &s, &c);
 }
 
-__global__ void qk_norm_rope_kv_write_hybrid_kernel(
+__global__ void precompute_rope_cos_sin_kernel(
+    const double* __restrict__ d_rope_inv_freq,
+    float2* __restrict__ d_rope_cos_sin,
+    const DeviceStepParams* __restrict__ d_params,
+    int half_d
+) {
+    const int row = blockIdx.x;
+    if (row >= d_params->m) return;
+    const int pair = threadIdx.x;
+    if (pair >= half_d) return;
+    const int pos = d_params->pos[row];
+    float s, c;
+    rope_sincos_f64(pos, pair, d_rope_inv_freq, s, c);
+    d_rope_cos_sin[static_cast<size_t>(row) * half_d + pair] = make_float2(s, c);
+}
+
+__global__ __launch_bounds__(256) void qk_norm_rope_kv_write_hybrid_kernel(
     half* __restrict__ q_f16,
     const half* __restrict__ k_in_f16,
     const half* __restrict__ v_in_f16,
@@ -50,73 +66,44 @@ __global__ void qk_norm_rope_kv_write_hybrid_kernel(
     int head_dim,
     float rms_eps,
     bool apply_rope,
-    const double* __restrict__ d_rope_inv_freq
+    const float2* __restrict__ d_rope_cos_sin
 ) {
-    const int row = blockIdx.y;
-    if (row >= d_params->m) return;
-    const int head_global = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int n_heads_tot = n_q_heads + n_kv_heads;
+    const int m = d_params->m;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int head_flat = blockIdx.x * 8 + wid;
+    if (head_flat >= m * n_heads_tot) return;
+
+    const int row = head_flat / n_heads_tot;
+    const int head_global = head_flat - row * n_heads_tot;
     const int pos = d_params->pos[row];
     const int half_d = head_dim >> 1;
 
     const bool is_q = head_global < n_q_heads;
     const int h = is_q ? head_global : (head_global - n_q_heads);
 
-    const half* in_ptr = is_q
-        ? (q_f16 + (static_cast<size_t>(row) * n_q_heads + h) * head_dim)
-        : (k_in_f16 + (static_cast<size_t>(row) * n_kv_heads + h) * head_dim);
+    if (!is_q && !is_swa && !apply_rope) {
+        const bool use_inf = (d_params->use_in_flight_kv != 0);
+        if (!use_inf && (pos < 0 || pos >= kv.max_seq)) return;
 
-    __shared__ float vals[128];
-    __shared__ float warp_sums[4];
+        const half* k_ptr = k_in_f16 + (static_cast<size_t>(row) * n_kv_heads + h) * head_dim;
+        const half* v_ptr = v_in_f16 + (static_cast<size_t>(row) * n_kv_heads + h) * head_dim;
 
-    const float x = __half2float(in_ptr[tid]);
-    float sq = x * x;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sq += __shfl_xor_sync(0xffffffffu, sq, off);
-    }
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
-    if (lane == 0) warp_sums[wid] = sq;
-    __syncthreads();
-    const float total_sq = warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
-    const float inv_rms = rsqrtf(total_sq / static_cast<float>(head_dim) + rms_eps);
-
-    const float normed = x * inv_rms;
-    vals[tid] = normed;
-    __syncthreads();
-
-    float out_v = normed;
-    if (apply_rope) {
-        const int pair = (tid < half_d) ? tid : (tid - half_d);
-        float s, c;
-        rope_sincos_f64(pos, pair, d_rope_inv_freq, s, c);
-        if (tid < half_d) {
-            out_v = vals[pair] * c - vals[pair + half_d] * s;
-        } else {
-            out_v = vals[pair + half_d] * c + vals[pair] * s;
+        float kx[4];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+            const float xv = __half2float(k_ptr[grp * 32 + lane]);
+            kx[grp] = xv;
+            sq = fmaf(xv, xv, sq);
         }
-    }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        }
+        const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
 
-    if (is_q) {
-        q_f16[(static_cast<size_t>(row) * n_q_heads + h) * head_dim + tid] = __float2half_rn(out_v);
-        return;
-    }
-
-    const bool use_inf = (d_params->use_in_flight_kv != 0);
-    if (!use_inf && (pos < 0 || pos >= kv.max_seq)) return;
-
-    const half* v_src = v_in_f16 + (static_cast<size_t>(row) * n_kv_heads + h) * head_dim;
-    if (is_swa) {
-        size_t dst_off = use_inf
-            ? inf_swa_off(layer_local_idx, h, row)
-            : swa_slot_offset(layer_local_idx, h, pos % kSwaRingCap);
-        half* k_dst = use_inf ? (kv.inflight_swa_k + dst_off) : (kv.swa_k + dst_off);
-        half* v_dst = use_inf ? (kv.inflight_swa_v + dst_off) : (kv.swa_v + dst_off);
-        k_dst[tid] = __float2half_rn(out_v);
-        v_dst[tid] = v_src[tid];
-    } else {
-        const float v_val = __half2float(v_src[tid]);
         uint32_t* k_codes_dst = nullptr;
         uint32_t* v_codes_dst = nullptr;
         half2* k_params_dst = nullptr;
@@ -139,9 +126,70 @@ __global__ void qk_norm_rope_kv_write_hybrid_kernel(
             k_params_dst = kv.global_k_params + poff;
             v_params_dst = kv.global_v_params + poff;
         }
-        asym_int4_quant_group32(out_v, lane, k_codes_dst + wid * 4, k_params_dst + wid);
-        asym_int4_quant_group32(v_val, lane, v_codes_dst + wid * 4, v_params_dst + wid);
+        #pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+            asym_int4_quant_group32(kx[grp] * inv_rms, lane, k_codes_dst + grp * 4, k_params_dst + grp);
+            asym_int4_quant_group32(__half2float(v_ptr[grp * 32 + lane]), lane, v_codes_dst + grp * 4, v_params_dst + grp);
+        }
+        return;
     }
+
+    const int p0 = lane << 1;
+    const half* in_ptr = is_q
+        ? (q_f16 + (static_cast<size_t>(row) * n_q_heads + h) * head_dim)
+        : (k_in_f16 + (static_cast<size_t>(row) * n_kv_heads + h) * head_dim);
+
+    const float2 lo = __half22float2(*reinterpret_cast<const half2*>(in_ptr + p0));
+    const float2 hi = __half22float2(*reinterpret_cast<const half2*>(in_ptr + p0 + half_d));
+    float sq = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    }
+    const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
+
+    float oa0 = lo.x * inv_rms;
+    float ob0 = lo.y * inv_rms;
+    float oa1 = hi.x * inv_rms;
+    float ob1 = hi.y * inv_rms;
+
+    if (apply_rope) {
+        const float2* cs_row = d_rope_cos_sin + static_cast<size_t>(row) * half_d + p0;
+        const float2 sc0 = cs_row[0];
+        const float2 sc1 = cs_row[1];
+        const float na0 = oa0 * sc0.y - oa1 * sc0.x;
+        const float na1 = oa1 * sc0.y + oa0 * sc0.x;
+        const float nb0 = ob0 * sc1.y - ob1 * sc1.x;
+        const float nb1 = ob1 * sc1.y + ob0 * sc1.x;
+        oa0 = na0;
+        oa1 = na1;
+        ob0 = nb0;
+        ob1 = nb1;
+    }
+
+    const half2 out_lo = __floats2half2_rn(oa0, ob0);
+    const half2 out_hi = __floats2half2_rn(oa1, ob1);
+
+    if (is_q) {
+        half* q_dst = q_f16 + (static_cast<size_t>(row) * n_q_heads + h) * head_dim;
+        *reinterpret_cast<half2*>(q_dst + p0) = out_lo;
+        *reinterpret_cast<half2*>(q_dst + p0 + half_d) = out_hi;
+        return;
+    }
+
+    const bool use_inf = (d_params->use_in_flight_kv != 0);
+    if (!use_inf && (pos < 0 || pos >= kv.max_seq)) return;
+
+    const half* v_src = v_in_f16 + (static_cast<size_t>(row) * n_kv_heads + h) * head_dim;
+    size_t dst_off = use_inf
+        ? inf_swa_off(layer_local_idx, h, row)
+        : swa_slot_offset(layer_local_idx, h, pos % kSwaRingCap);
+    half* k_dst = use_inf ? (kv.inflight_swa_k + dst_off) : (kv.swa_k + dst_off);
+    half* v_dst = use_inf ? (kv.inflight_swa_v + dst_off) : (kv.swa_v + dst_off);
+    *reinterpret_cast<half2*>(k_dst + p0) = out_lo;
+    *reinterpret_cast<half2*>(k_dst + p0 + half_d) = out_hi;
+    *reinterpret_cast<half2*>(v_dst + p0) = *reinterpret_cast<const half2*>(v_src + p0);
+    *reinterpret_cast<half2*>(v_dst + p0 + half_d) = *reinterpret_cast<const half2*>(v_src + p0 + half_d);
 }
 
 __global__ void commit_kv_kernel(
@@ -205,6 +253,21 @@ void init_kernel_attrs() {
     });
 }
 
+void precompute_rope_cos_sin(
+    const double* d_rope_inv_freq,
+    float2* d_rope_cos_sin,
+    const DeviceStepParams* d_params,
+    int m_launch,
+    int head_dim,
+    cudaStream_t stream
+) {
+    if (m_launch <= 0) return;
+    const int half_d = head_dim >> 1;
+    precompute_rope_cos_sin_kernel<<<m_launch, half_d, 0, stream>>>(
+        d_rope_inv_freq, d_rope_cos_sin, d_params, half_d);
+    CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void qk_norm_rope_kv_write_hybrid(
     half* q_f16,
     const half* k_in_f16,
@@ -219,17 +282,18 @@ void qk_norm_rope_kv_write_hybrid(
     int head_dim,
     float rms_eps,
     bool apply_rope,
-    const double* d_rope_inv_freq,
+    const float2* d_rope_cos_sin,
     cudaStream_t stream
 ) {
     if (head_dim != kHeadDim) {
         throw std::runtime_error("qk_norm_rope_kv_write_hybrid requires head_dim == 128");
     }
     if (m_launch <= 0) return;
-    dim3 grid(n_q_heads + n_kv_heads, m_launch);
-    qk_norm_rope_kv_write_hybrid_kernel<<<grid, 128, 0, stream>>>(
+    const int n_heads_tot = n_q_heads + n_kv_heads;
+    const int grid_x = (m_launch * n_heads_tot + 7) >> 3;
+    qk_norm_rope_kv_write_hybrid_kernel<<<grid_x, 256, 0, stream>>>(
         q_f16, k_in_f16, v_in_f16, kv, layer_local_idx, is_swa, d_params,
-        n_q_heads, n_kv_heads, head_dim, rms_eps, apply_rope, d_rope_inv_freq);
+        n_q_heads, n_kv_heads, head_dim, rms_eps, apply_rope, d_rope_cos_sin);
     CUDA_CHECK(cudaPeekAtLastError());
 }
 

@@ -10,11 +10,15 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace mge {
 
@@ -302,6 +306,91 @@ PrefixCache::~PrefixCache() {
     }
 }
 
+struct PrefixCache::CopyPool {
+    static constexpr int kWorkers = 3;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> job_gen{0};
+    std::atomic<int> done{0};
+    std::atomic<bool> busy_hint{false};
+    std::function<void(int)> task;
+    std::thread threads[kWorkers];
+
+    CopyPool() {
+        for (int w = 0; w < kWorkers; ++w) {
+            threads[w] = std::thread([this, w]() {
+                uint64_t seen = 0;
+                while (true) {
+                    uint64_t cur = job_gen.load(std::memory_order_acquire);
+                    if (cur == seen) {
+                        if (busy_hint.load(std::memory_order_relaxed)) {
+                            for (int spin = 0; spin < 2000 && cur == seen && !stop.load(std::memory_order_relaxed); ++spin) {
+                                #if defined(__x86_64__)
+                                __builtin_ia32_pause();
+                                #endif
+                                cur = job_gen.load(std::memory_order_acquire);
+                            }
+                        }
+                        if (cur == seen) {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv.wait(lk, [&]() {
+                                return stop.load(std::memory_order_relaxed) ||
+                                       job_gen.load(std::memory_order_acquire) != seen;
+                            });
+                            cur = job_gen.load(std::memory_order_acquire);
+                        }
+                    }
+                    if (stop.load(std::memory_order_acquire) && cur == seen) break;
+                    seen = cur;
+                    task(w);
+                    done.fetch_add(1, std::memory_order_release);
+                }
+            });
+        }
+    }
+
+    ~CopyPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop.store(true, std::memory_order_release);
+            busy_hint.store(false, std::memory_order_relaxed);
+        }
+        cv.notify_all();
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void set_busy(bool b) {
+        busy_hint.store(b, std::memory_order_relaxed);
+    }
+
+    template <typename Fn>
+    void run(Fn&& fn) {
+        task = [&](int w) { fn(w); };
+        done.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            job_gen.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
+        fn(kWorkers);
+        while (done.load(std::memory_order_acquire) < kWorkers) {
+            #if defined(__x86_64__)
+            __builtin_ia32_pause();
+            #endif
+        }
+        task = nullptr;
+    }
+};
+
+void PrefixCache::ensure_copy_pool() {
+    if (!copy_pool_) {
+        copy_pool_ = std::make_unique<CopyPool>();
+    }
+}
+
 void PrefixCache::ensure_dma_buffers() {
     if (dma_buf_[0]) return;
     for (int i = 0; i < 2; ++i) {
@@ -570,7 +659,7 @@ bool PrefixCache::load_block_from_disk(const Hash128& hash, GlobalBlock& out) {
     DiskFileHeader hdr{};
     out.hash = hash;
     out.bytes = expected_bytes;
-    out.data.resize(expected_bytes);
+    out.data.allocate(expected_bytes);
     const bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
                     hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
                     hdr.kind == kDiskKindBlock &&
@@ -614,8 +703,8 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
     out.key = key;
     out.tail_pages = expected_tail_pages;
     out.bytes = expected_bytes;
-    out.swa_ring.resize(swa_total);
-    out.tail_global.resize(tail_bytes);
+    out.swa_ring.allocate(swa_total);
+    out.tail_global.allocate(tail_bytes);
     bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
               hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
               hdr.kind == kDiskKindSnap &&
@@ -843,22 +932,102 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
     const int restore_len = best_key.n_snap;
     auto t0 = std::chrono::high_resolution_clock::now();
 
+    ensure_copy_pool();
+    struct PoolBusyGuard {
+        CopyPool* pool;
+        explicit PoolBusyGuard(CopyPool* p) : pool(p) { if (pool) pool->set_busy(true); }
+        ~PoolBusyGuard() { if (pool) pool->set_busy(false); }
+    } pool_guard(copy_pool_.get());
+
     std::vector<GlobalBlock> temp_blocks;
     temp_blocks.reserve(restore_blocks);
     std::vector<int> block_temp_idx(restore_blocks, -1);
     bool used_disk = false;
 
+    std::vector<int> missing_disk_b;
+    missing_disk_b.reserve(restore_blocks);
     for (int b = restore_blocks - 1; b >= 0; --b) {
-        if (blocks_.count(bhashes[b]) != 0) continue;
-        GlobalBlock loaded;
-        if (!load_block_from_disk(bhashes[b], loaded)) {
+        if (blocks_.count(bhashes[b]) == 0) {
+            missing_disk_b.push_back(b);
+        }
+    }
+    if (!missing_disk_b.empty()) {
+        used_disk = true;
+        const size_t n_miss = missing_disk_b.size();
+        temp_blocks.resize(n_miss);
+        std::vector<uint8_t> ok_flags(n_miss, 0);
+        std::vector<std::string> miss_paths(n_miss);
+        std::vector<size_t> miss_bytes(n_miss, 0);
+        for (size_t i = 0; i < n_miss; ++i) {
+            const int b = missing_disk_b[i];
+            auto dit = disk_blocks_.find(bhashes[b]);
+            if (dit == disk_blocks_.end()) {
+                ++misses_;
+                publish_stats();
+                return res;
+            }
+            miss_paths[i] = dit->second.path;
+            miss_bytes[i] = dit->second.bytes;
+        }
+        auto read_one = [&](size_t i) {
+            try {
+                const int b = missing_disk_b[i];
+                const Hash128 h = bhashes[b];
+                const size_t expected_bytes = miss_bytes[i];
+                int fd = open(miss_paths[i].c_str(), O_RDONLY);
+                if (fd < 0) return;
+                (void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED | POSIX_FADV_SEQUENTIAL);
+                DiskFileHeader hdr{};
+                temp_blocks[i].hash = h;
+                temp_blocks[i].bytes = expected_bytes;
+                temp_blocks[i].data.allocate(expected_bytes);
+                const bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
+                                hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
+                                hdr.kind == kDiskKindBlock &&
+                                (model_fingerprint_ == 0 || hdr.fingerprint == model_fingerprint_) &&
+                                hdr.hash_lo == h.lo && hdr.hash_hi == h.hi &&
+                                hdr.payload_bytes == expected_bytes &&
+                                read_all_fd(fd, temp_blocks[i].data.data(), expected_bytes);
+                close(fd);
+                if (ok) {
+                    utimensat(AT_FDCWD, miss_paths[i].c_str(), nullptr, 0);
+                    ok_flags[i] = 1;
+                }
+            } catch (...) {
+                ok_flags[i] = 0;
+            }
+        };
+        if (n_miss < 4) {
+            for (size_t i = 0; i < n_miss; ++i) read_one(i);
+        } else {
+            copy_pool_->run([&](int w) {
+                for (size_t i = static_cast<size_t>(w); i < n_miss; i += 4) read_one(i);
+            });
+        }
+        bool all_ok = true;
+        for (size_t i = 0; i < n_miss; ++i) {
+            const int b = missing_disk_b[i];
+            auto dit = disk_blocks_.find(bhashes[b]);
+            if (ok_flags[i]) {
+                block_temp_idx[b] = static_cast<int>(i);
+                if (dit != disk_blocks_.end()) {
+                    disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
+                }
+            } else {
+                all_ok = false;
+                if (dit != disk_blocks_.end()) {
+                    unlink(dit->second.path.c_str());
+                    disk_used_bytes_ = (disk_used_bytes_ >= dit->second.bytes) ? (disk_used_bytes_ - dit->second.bytes) : 0;
+                    disk_block_lru_.erase(dit->second.lru_it);
+                    disk_blocks_.erase(dit);
+                }
+            }
+        }
+        if (!all_ok) {
             ++misses_;
             publish_stats();
             return res;
         }
-        block_temp_idx[b] = static_cast<int>(temp_blocks.size());
-        temp_blocks.push_back(std::move(loaded));
-        used_disk = true;
     }
 
     SwaSnapshot temp_snap;
@@ -914,9 +1083,20 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
                     wait_slot(slot);
                     const size_t src_off = arr_offset_in_block(arr, g);
                     uint8_t* dst_stage = dma_buf_[slot];
-                    for (int bi = 0; bi < b_cnt; ++bi) {
-                        std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
-                                    bptrs[b0 + bi]->data.data() + src_off, sb);
+                    if (b_cnt >= 8 && sb >= 65536) {
+                        copy_pool_->run([&](int w) {
+                            const int bi0 = (b_cnt * w) / 4;
+                            const int bi1 = (b_cnt * (w + 1)) / 4;
+                            for (int bi = bi0; bi < bi1; ++bi) {
+                                std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
+                                            bptrs[b0 + bi]->data.data() + src_off, sb);
+                            }
+                        });
+                    } else {
+                        for (int bi = 0; bi < b_cnt; ++bi) {
+                            std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
+                                        bptrs[b0 + bi]->data.data() + src_off, sb);
+                        }
                     }
                     uint8_t* d_dst = global_dev_ptr(kv, arr, g, b0 * kPagesPerBlock);
                     CUDA_CHECK(cudaMemcpyAsync(d_dst, dst_stage, xfer_b, cudaMemcpyHostToDevice, stream));
@@ -1106,7 +1286,7 @@ double PrefixCache::save_state(
             std::vector<GlobalBlock> new_blks(run_cnt);
             for (int r = 0; r < run_cnt; ++r) {
                 new_blks[r].hash = bhashes[run_start + r];
-                new_blks[r].data.resize(blk_bytes);
+                new_blks[r].data.allocate(blk_bytes);
                 new_blks[r].bytes = blk_bytes;
             }
             for (int arr = 0; arr < 4; ++arr) {
@@ -1168,7 +1348,7 @@ double PrefixCache::save_state(
             sn.key = skey;
             sn.tail_pages = tail_pages;
             const size_t swa_total = kv::swa_pool_bytes();
-            sn.swa_ring.resize(swa_total);
+            sn.swa_ring.allocate(swa_total);
             const uint8_t* d_swa = static_cast<const uint8_t*>(engine.kv_swa_pool_ptr());
             for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
                 const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
@@ -1184,7 +1364,7 @@ double PrefixCache::save_state(
 
             if (tail_pages > 0) {
                 const size_t tail_bytes = snap_bytes - swa_total;
-                sn.tail_global.resize(tail_bytes);
+                sn.tail_global.allocate(tail_bytes);
                 const int start_page = full_blocks * kPagesPerBlock;
                 for (int arr = 0; arr < 4; ++arr) {
                     const size_t sb = static_cast<size_t>(tail_pages) * arr_page_bytes(arr);

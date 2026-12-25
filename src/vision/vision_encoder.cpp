@@ -6,12 +6,21 @@
 #include "mtmd-model.h"
 #include "mtmd-subcontext.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <set>
 #include <stdexcept>
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+#include <sched.h>
+#include <unistd.h>
 
 namespace mge {
 
@@ -57,6 +66,8 @@ struct VisionEncoder::Impl {
     std::unique_ptr<mtmd_subcontext> subctx;
     std::unique_ptr<mtmd_image_preprocessor_muse_glimmer> preproc;
     int hidden_size = 6656;
+    cpu_set_t phys_mask{};
+    bool has_phys_mask = false;
 };
 
 VisionEncoder::VisionEncoder(
@@ -85,6 +96,45 @@ VisionEncoder::VisionEncoder(
     impl_->hidden_size = impl_->models.v->n_mmproj_embd();
     if (impl_->hidden_size != 6656) {
         throw std::runtime_error("VisionEncoder: expected n_mmproj_embd=6656 got " + std::to_string(impl_->hidden_size));
+    }
+
+    {
+        namespace fs = std::filesystem;
+        std::set<std::pair<int, int>> seen_cores;
+        cpu_set_t phys_mask{};
+        CPU_ZERO(&phys_mask);
+        int phys_count = 0;
+        std::error_code ec;
+        const fs::path cpu_root("/sys/devices/system/cpu");
+        if (fs::is_directory(cpu_root, ec)) {
+            std::vector<int> cpu_ids;
+            for (const auto& ent : fs::directory_iterator(cpu_root, ec)) {
+                const std::string name = ent.path().filename().string();
+                if (name.size() <= 3 || name.compare(0, 3, "cpu") != 0) continue;
+                char* endp = nullptr;
+                long id = std::strtol(name.c_str() + 3, &endp, 10);
+                if (endp && *endp == '\0' && id >= 0 && id < CPU_SETSIZE) {
+                    cpu_ids.push_back(static_cast<int>(id));
+                }
+            }
+            std::sort(cpu_ids.begin(), cpu_ids.end());
+            for (int id : cpu_ids) {
+                const fs::path base = cpu_root / ("cpu" + std::to_string(id)) / "topology";
+                std::ifstream pkg_f(base / "physical_package_id");
+                std::ifstream core_f(base / "core_id");
+                int pkg_id = 0, core_id = 0;
+                if ((pkg_f >> pkg_id) && (core_f >> core_id)) {
+                    if (seen_cores.emplace(pkg_id, core_id).second) {
+                        CPU_SET(id, &phys_mask);
+                        ++phys_count;
+                    }
+                }
+            }
+        }
+        if (phys_count > 0 && n_threads_ <= phys_count) {
+            impl_->phys_mask = phys_mask;
+            impl_->has_phys_mask = true;
+        }
     }
 
     impl_->backends = std::make_unique<mtmd_backends>(
@@ -160,6 +210,20 @@ EncodedImage VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len) 
     std::vector<float> out_f32(expected);
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        cpu_set_t prev_mask{};
+        bool restore_affinity = false;
+        if (impl_->has_phys_mask && sched_getaffinity(0, sizeof(prev_mask), &prev_mask) == 0) {
+            if (sched_setaffinity(0, sizeof(impl_->phys_mask), &impl_->phys_mask) == 0) {
+                restore_affinity = true;
+            }
+        }
+        struct AffinityGuard {
+            const cpu_set_t* prev;
+            bool active;
+            ~AffinityGuard() {
+                if (active) (void)sched_setaffinity(0, sizeof(cpu_set_t), prev);
+            }
+        } aff_guard{&prev_mask, restore_affinity};
         if (!impl_->subctx->encode_batch(n_threads_, &batch, out_f32)) {
             throw std::runtime_error("VisionEncoder: mtmd_subcontext::encode_batch failed");
         }
@@ -178,7 +242,27 @@ EncodedImage VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len) 
         const float* row = out_f32.data() + static_cast<size_t>(t) * res.hidden_size;
         uint16_t* dst = res.embd_bf16.data() + static_cast<size_t>(t) * res.hidden_size;
         double sq = 0.0;
-        for (int c = 0; c < res.hidden_size; ++c) {
+        int c = 0;
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+        const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+        const __m512 inf_vec = _mm512_set1_ps(INFINITY);
+        for (; c + 16 <= res.hidden_size; c += 16) {
+            const __m512 v = _mm512_loadu_ps(row + c);
+            const __mmask16 ord = _mm512_cmp_ps_mask(v, v, _CMP_ORD_Q);
+            const __mmask16 fin = _mm512_cmp_ps_mask(_mm512_andnot_ps(sign_mask, v), inf_vec, _CMP_LT_OQ);
+            if ((ord & fin) != 0xFFFFu) {
+                throw std::runtime_error("VisionEncoder: non-finite embedding value produced");
+            }
+            const __m256bh bf = _mm512_cvtneps_pbh(v);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), reinterpret_cast<__m256i>(bf));
+            const __m512d d0 = _mm512_cvtps_pd(_mm512_castps512_ps256(v));
+            const __m512d d1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1));
+            const __m512d s0 = _mm512_mul_pd(d0, d0);
+            const __m512d s1 = _mm512_mul_pd(d1, d1);
+            sq += _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
+        }
+#endif
+        for (; c < res.hidden_size; ++c) {
             float v = row[c];
             if (!std::isfinite(v)) {
                 throw std::runtime_error("VisionEncoder: non-finite embedding value produced");

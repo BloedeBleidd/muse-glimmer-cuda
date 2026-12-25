@@ -19,7 +19,23 @@ constexpr float kReconInt8ScaleMul1 = 4.0f * (1774.0f / 262144.0f);
 
 inline size_t align256(size_t n) { return (n + 255u) & ~static_cast<size_t>(255u); }
 
-template <bool pre_scale>
+__device__ __forceinline__ uint4 swiglu_u4(uint4 g_u4, uint4 u_u4) {
+    const __half2* g2 = reinterpret_cast<const __half2*>(&g_u4);
+    const __half2* u2 = reinterpret_cast<const __half2*>(&u_u4);
+    uint4 out;
+    __half2* o2 = reinterpret_cast<__half2*>(&out);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 gf = __half22float2(g2[k]);
+        const float2 uf = __half22float2(u2[k]);
+        const float sx = gf.x / (1.0f + expf(-gf.x));
+        const float sy = gf.y / (1.0f + expf(-gf.y));
+        o2[k] = __floats2half2_rn(sx * uf.x, sy * uf.y);
+    }
+    return out;
+}
+
+template <bool pre_scale, bool fused_swiglu = false>
 __global__ __launch_bounds__(256)
 void had_r_128_quant_int8_smem_mma_kernel(
     const uint4* __restrict__ input_ptr,
@@ -27,7 +43,8 @@ void had_r_128_quant_int8_smem_mma_kernel(
     float* __restrict__ row_scales,
     const uint4* __restrict__ scale_ptr,
     const int cols,
-    const float mma_scale
+    const float mma_scale,
+    const uint4* __restrict__ up_ptr = nullptr
 ) {
     extern __shared__ half s_row[];
     __shared__ float s_amax[8];
@@ -44,6 +61,7 @@ void had_r_128_quant_int8_smem_mma_kernel(
     const uint2 h1_ps = had_sylvester_mma_ps_128<false>(lane);
 
     const uint4* x_row = input_ptr + static_cast<size_t>(row) * (cols >> 3);
+    const uint4* up_row = fused_swiglu ? (up_ptr + static_cast<size_t>(row) * (cols >> 3)) : nullptr;
     uint4* s_u4 = reinterpret_cast<uint4*>(s_row);
     int8_t* xq_row = output_ptr + static_cast<size_t>(row) * cols;
 
@@ -53,6 +71,9 @@ void had_r_128_quant_int8_smem_mma_kernel(
         const bool valid = blk < blocks;
         const int u4_off = tile * 32 + lane;
         uint4 raw = valid ? x_row[u4_off] : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (fused_swiglu) {
+            if (valid) raw = swiglu_u4(raw, up_row[u4_off]);
+        }
         if constexpr (pre_scale) {
             if (valid) raw = had_mul_u4_h2(raw, scale_ptr[u4_off]);
         }
@@ -131,7 +152,7 @@ void reconstruct_int8_kernel(
     const uint16_t* gp = g_packed +
         (static_cast<size_t>(kb * 8 + warp_id) * packed_blocks_n + packed_n_offset + nb * 2) * packed_size;
     if (lane_id < row_int4) {
-        reinterpret_cast<int4*>(s_packed[warp_id])[lane_id] = reinterpret_cast<const int4*>(gp)[lane_id];
+        reinterpret_cast<int4*>(s_packed[warp_id])[lane_id] = __ldcs(reinterpret_cast<const int4*>(gp) + lane_id);
     }
     __syncwarp();
 
@@ -597,6 +618,76 @@ void exl3_linear_prefill_int8_launch(
     }
 
     igemm_had_quant_int8(A, xq, row_scales, suh, M, K, stream);
+
+    for (int n_offset = 0; n_offset < full_n; n_offset += slice_n) {
+        const int cur_n = std::min(slice_n, full_n - n_offset);
+        igemm_reconstruct_int8_slice(wq, trellis, K, full_n, n_offset, cur_n, bits, half_k, stream);
+        void* y_col = out_f32
+            ? static_cast<void*>(static_cast<float*>(C) + n_offset)
+            : static_cast<void*>(static_cast<half*>(C) + n_offset);
+        igemm_had_matmul_slice(xq, wq, y_col, row_scales, svh + n_offset, M, cur_n, K, full_n, out_f32, stream);
+    }
+}
+
+void exl3_linear_prefill_swiglu_int8_launch(
+    const half* gate_f16,
+    const half* up_f16,
+    const uint16_t* trellis,
+    const half* suh,
+    const half* svh,
+    void* C,
+    int M,
+    int K,
+    int full_n,
+    int bits,
+    bool half_k,
+    bool out_f32,
+    void* work_buf,
+    size_t work_bytes,
+    size_t max_wq_bytes,
+    cudaStream_t stream
+) {
+    if (M <= 0 || full_n <= 0 || K <= 0) return;
+
+    const size_t xq_bytes = align256(static_cast<size_t>(M) * K);
+    const size_t rs_bytes = align256(static_cast<size_t>(M) * sizeof(float));
+    if (xq_bytes + rs_bytes >= work_bytes) {
+        throw std::runtime_error("exl3_linear_prefill_swiglu_int8_launch: work_buf too small");
+    }
+    const size_t wq_avail = work_bytes - xq_bytes - rs_bytes;
+    const size_t wq_cap = std::min(wq_avail, max_wq_bytes);
+
+    uint8_t* p = static_cast<uint8_t*>(work_buf);
+    int8_t* xq = reinterpret_cast<int8_t*>(p);
+    float* row_scales = reinterpret_cast<float*>(p + xq_bytes);
+    int8_t* wq = reinterpret_cast<int8_t*>(p + xq_bytes + rs_bytes);
+
+    const int max_n = static_cast<int>((wq_cap / static_cast<size_t>(K)) & ~static_cast<size_t>(127));
+    if (max_n < 128) {
+        throw std::runtime_error("exl3_linear_prefill_swiglu_int8_launch: wq_cap too small");
+    }
+
+    int slice_n = full_n;
+    if (full_n > max_n) {
+        const int n_slices = (full_n + max_n - 1) / max_n;
+        const int bal = ((full_n + n_slices - 1) / n_slices + 127) & ~127;
+        slice_n = std::min(bal, max_n);
+    }
+
+    if ((K % 128) != 0 || K > 24576) {
+        throw std::runtime_error("exl3_linear_prefill_swiglu_int8_launch: invalid K");
+    }
+    const size_t smem = static_cast<size_t>(K) * sizeof(half);
+    const float mma_scale = kInvSqrt128 * 4.0f;
+    had_r_128_quant_int8_smem_mma_kernel<true, true><<<M, 256, smem, stream>>>(
+        reinterpret_cast<const uint4*>(gate_f16),
+        xq,
+        row_scales,
+        reinterpret_cast<const uint4*>(suh),
+        K,
+        mma_scale,
+        reinterpret_cast<const uint4*>(up_f16));
+    cuda_check(cudaPeekAtLastError());
 
     for (int n_offset = 0; n_offset < full_n; n_offset += slice_n) {
         const int cur_n = std::min(slice_n, full_n - n_offset);

@@ -94,6 +94,7 @@ MuseGlimmerEngine::MuseGlimmerEngine(
     ops::init_kernel_attrs();
     kv::init_kernel_attrs();
     ops::init_attention_decode_attrs();
+    ops::init_attention_prefill_attrs();
     ops::init_solospec_lora_attrs();
     weights_ = load_model_weights(model_dir, cfg_);
 
@@ -138,6 +139,7 @@ MuseGlimmerEngine::MuseGlimmerEngine(
     reserve(sz, static_cast<size_t>(cfg_.num_hidden_layers) * sizeof(int32_t));
     reserve(sz, static_cast<size_t>(cfg_.num_hidden_layers) * sizeof(int32_t));
     reserve(sz, static_cast<size_t>(cfg_.head_dim / 2) * sizeof(double));
+    reserve(sz, static_cast<size_t>(M) * (cfg_.head_dim / 2) * sizeof(float2));
     reserve(sz, per_layer_tbl_bytes * cfg_.num_hidden_layers);
     reserve(sz, kLayerActUnionBytes);
     reserve(sz, kWorkUnionBytes);
@@ -159,6 +161,7 @@ MuseGlimmerEngine::MuseGlimmerEngine(
     d_swa_idx_ = alloc_from<int32_t>(base, cur, cfg_.num_hidden_layers);
     d_global_idx_ = alloc_from<int32_t>(base, cur, cfg_.num_hidden_layers);
     d_rope_inv_freq_ = alloc_from<double>(base, cur, cfg_.head_dim / 2);
+    d_rope_cos_sin_ = alloc_from<float2>(base, cur, static_cast<size_t>(M) * (cfg_.head_dim / 2));
 
     cur = align_up(cur, 256);
     uint8_t* tbl_base = base + cur;
@@ -366,6 +369,17 @@ MuseGlimmerEngine::MuseGlimmerEngine(
     CUDA_CHECK(cudaEventRecord(commit_params_copied_ev_, stream_));
     CUDA_CHECK(cudaEventRecord(embed_copied_ev_, stream_));
 
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, size_t(30) * 1024 * 1024));
+
+    {
+        std::vector<int32_t> w1(1, 0);
+        std::vector<int32_t> w21(21, 0);
+        (void)prefill(w1, {}, 1);
+        reset_kv();
+        (void)prefill(w21, {}, 1);
+        reset_kv();
+    }
+
     std::printf("[Engine] Ready: ubatch=%d, SWA_R=%d (%.2f MiB), Global_AsymInt4=%d tok (%.2f MiB), "
                 "in_flight=%.2f MiB, ScratchPool=%.2f MiB\n",
                 kMaxUbatch, kv::kSwaRingCap, static_cast<double>(swa_bytes) / (1024.0 * 1024.0),
@@ -406,6 +420,24 @@ void MuseGlimmerEngine::clear_spec_graphs() {
 void MuseGlimmerEngine::load_solospec(const std::string& adapter_dir, bool fp16_mode) {
     clear_spec_graphs();
     solospec_ = std::make_unique<SoloSpecAdapter>(load_solospec_adapter(adapter_dir, cfg_, fp16_mode));
+    {
+        DeviceStepParams sp{};
+        sp.m = 16;
+        sp.committed_len = 0;
+        sp.sliding_window = cfg_.sliding_window;
+        sp.lora_row_start = 8;
+        sp.use_in_flight_kv = 1;
+        sp.commit_count = 0;
+        for (int r = 0; r < 16; ++r) {
+            sp.pos[r] = r;
+            sp.batch_mask[r] = (1u << (r + 1)) - 1u;
+        }
+        std::vector<int32_t> toks(16, 0);
+        std::vector<int32_t> ids(16 * 5);
+        std::vector<float> vals(16 * 5);
+        forward_spec_batch(toks.data(), sp, 5, false, ids.data(), vals.data());
+        reset_kv();
+    }
     print_vram_summary(fp16_mode ? "after SoloSpec FP16 load" : "after SoloSpec FP8 load");
 }
 
@@ -430,8 +462,9 @@ void MuseGlimmerEngine::forward_layers(int m, bool is_prefill, bool fuse_final_n
     const int hd = cfg_.head_dim;
     const float sm_scale = cfg_.qk_scale_factor / std::sqrt(static_cast<float>(hd));
     const bool use_int8_prefill = is_prefill && (m >= prefill_recon_threshold_);
+    const bool fuse_had_mgemm = (!use_int8_prefill && m <= 16);
 
-    auto run_linear = [&](const Exl3Linear& w, const half* in, void* out, int k, int n, bool out_f32) {
+    auto run_linear = [&](const Exl3Linear& w, const half* in, void* out, int k, int n, bool out_f32, bool pre_rotated = false) {
         if (use_int8_prefill) {
             exl3::exl3_linear_prefill_int8_launch(
                 in, w.trellis, w.suh, w.svh, out, m, k, n, w.bits, w.half_k, out_f32,
@@ -439,11 +472,22 @@ void MuseGlimmerEngine::forward_layers(int m, bool is_prefill, bool fuse_final_n
         } else {
             exl3::exl3_gemm_launch(
                 in, w.trellis, out, m, k, n, w.bits, w.half_k, out_f32,
-                w.suh, a_had_f16_, w.svh, exl3_locks_, stream_);
+                w.suh, a_had_f16_, w.svh, exl3_locks_, stream_, pre_rotated);
         }
     };
 
-    ops::rmsnorm_f32_to_f16(x_f32_, weights_.layers[0].input_ln, h_f16_, m, H, cfg_.rms_norm_eps, stream_);
+    if (cfg_.default_rope_theta > 0.0f) {
+        kv::precompute_rope_cos_sin(d_rope_inv_freq_, d_rope_cos_sin_, d_params_, m, hd, stream_);
+    }
+    if (fuse_had_mgemm) {
+        const LayerWeights& lw0 = weights_.layers[0];
+        ops::rmsnorm_f32_to_f16_had(
+            x_f32_, lw0.input_ln, h_f16_, a_had_f16_,
+            lw0.q_proj.suh, lw0.k_proj.suh, lw0.v_proj.suh, lw0.attn_gate_proj.suh,
+            4, m, H, cfg_.rms_norm_eps, stream_);
+    } else {
+        ops::rmsnorm_f32_to_f16(x_f32_, weights_.layers[0].input_ln, h_f16_, m, H, cfg_.rms_norm_eps, stream_);
+    }
 
     for (int li = 0; li < cfg_.num_hidden_layers; ++li) {
         const LayerWeights& lw = weights_.layers[li];
@@ -462,7 +506,7 @@ void MuseGlimmerEngine::forward_layers(int m, bool is_prefill, bool fuse_final_n
                 h_f16_, dt.qkvg_b, nullptr, m, H, kQkvgSliceW,
                 lw.q_proj.bits, lw.q_proj.half_k, dt.qkvg_suh, a_had_f16_, dt.qkvg_svh,
                 kQkvgNumSlices, dt.qkvg_size_n, dt.qkvg_c, dt.qkvg_n_stride, dt.qkvg_had_src, 4,
-                exl3_locks_, stream_);
+                exl3_locks_, stream_, fuse_had_mgemm);
         }
 
         if (!is_prefill && solospec_) {
@@ -475,22 +519,30 @@ void MuseGlimmerEngine::forward_layers(int m, bool is_prefill, bool fuse_final_n
         kv::qk_norm_rope_kv_write_hybrid(
             q_f16_, k_f16_, v_f16_, kv_, local_idx, is_swa,
             d_params_, m, nq, nkv, hd, cfg_.rms_norm_eps,
-            is_swa && (theta > 0.0f), d_rope_inv_freq_, stream_);
+            is_swa && (theta > 0.0f), d_rope_cos_sin_, stream_);
 
-        if (is_prefill) {
+        const bool use_decode_attn_in_prefill = is_prefill && (m < 256);
+        const bool fuse_o_had = (m <= 16);
+        if (is_prefill && !use_decode_attn_in_prefill) {
             ops::flash_attn2_prefill(
                 q_f16_, kv_, local_idx, is_swa, attn_out_f16_,
                 d_params_, m, nq, nkv, hd, sm_scale, stream_);
             ops::mul_sigmoid_f16(attn_out_f16_, gate_f16_, gated_out_f16_, m * Q, stream_);
         } else {
-            ops::attention_decode_splitk(
-                q_f16_, kv_, local_idx, is_swa, gated_out_f16_,
-                splitk_partial_o_, splitk_partial_ml_, d_params_,
-                m, nq, nkv, hd, sm_scale,
-                is_swa ? splits_swa_ : splits_global_, stream_, gate_f16_);
+            for (int r0 = 0; r0 < m; r0 += 16) {
+                const int sub_m = std::min(16, m - r0);
+                ops::attention_decode_splitk(
+                    q_f16_, kv_, local_idx, is_swa, gated_out_f16_,
+                    splitk_partial_o_, splitk_partial_ml_, d_params_,
+                    sub_m, nq, nkv, hd, sm_scale,
+                    is_swa ? splits_swa_ : splits_global_, stream_, gate_f16_,
+                    fuse_o_had ? lw.o_proj.suh : nullptr,
+                    fuse_o_had ? a_had_f16_ : nullptr,
+                    r0);
+            }
         }
 
-        run_linear(lw.o_proj, gated_out_f16_, branch_f32_, Q, H, true);
+        run_linear(lw.o_proj, fuse_o_had ? a_had_f16_ : gated_out_f16_, branch_f32_, Q, H, true, fuse_o_had);
         if (!is_prefill && solospec_) {
             ops::solospec_lora_o_add(
                 gated_out_f16_, solospec_->layers[li], branch_f32_,
@@ -498,32 +550,80 @@ void MuseGlimmerEngine::forward_layers(int m, bool is_prefill, bool fuse_final_n
                 solospec_->scale, solospec_->fp16_mode, stream_);
         }
 
-        ops::rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
-            x_f32_, branch_f32_, lw.post_attn_ln, lw.pre_ffn_ln, h_f16_,
-            m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+        if (fuse_had_mgemm) {
+            ops::rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16(
+                x_f32_, branch_f32_, lw.post_attn_ln, lw.pre_ffn_ln, nullptr, a_had_f16_,
+                lw.mlp_gate_proj.suh, lw.mlp_up_proj.suh, nullptr, nullptr, 2,
+                m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+        } else {
+            ops::rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
+                x_f32_, branch_f32_, lw.post_attn_ln, lw.pre_ffn_ln, h_f16_,
+                m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+        }
 
+        const bool use_h3_mlp = fuse_had_mgemm && lw.mlp_gate_proj.half_k && lw.mlp_gate_proj.bits == 3 &&
+                                lw.mlp_up_proj.half_k && lw.mlp_up_proj.bits == 3;
         if (use_int8_prefill) {
             run_linear(lw.mlp_gate_proj, h_f16_, mlp_gate_f16_, H, I, false);
             run_linear(lw.mlp_up_proj, h_f16_, mlp_up_f16_, H, I, false);
+        } else if (use_h3_mlp) {
+            exl3::exl3_mgemm_h3_mlp_launch(
+                a_had_f16_, lw.mlp_gate_proj.trellis, lw.mlp_up_proj.trellis,
+                mlp_gate_f16_, mlp_up_f16_, m, H, I, exl3_locks_, stream_);
         } else {
             exl3::exl3_mgemm_f16_launch(
                 h_f16_, dt.mlp_b, nullptr, m, H, I,
                 lw.mlp_gate_proj.bits, lw.mlp_gate_proj.half_k, dt.mlp_suh, a_had_f16_, dt.mlp_svh,
-                2, nullptr, dt.mlp_c, nullptr, nullptr, 0, exl3_locks_, stream_);
+                2, nullptr, dt.mlp_c, nullptr, nullptr, 0, exl3_locks_, stream_,
+                fuse_had_mgemm);
         }
 
-        ops::swiglu_f16(mlp_gate_f16_, mlp_up_f16_, mlp_gate_f16_, m * I, stream_);
-
-        run_linear(lw.mlp_down_proj, mlp_gate_f16_, branch_f32_, I, H, true);
+        const bool fuse_down_had = (!use_int8_prefill && m <= 16);
+        if (use_int8_prefill) {
+            exl3::exl3_linear_prefill_swiglu_int8_launch(
+                mlp_gate_f16_, mlp_up_f16_,
+                lw.mlp_down_proj.trellis, lw.mlp_down_proj.suh, lw.mlp_down_proj.svh,
+                branch_f32_, m, I, H, lw.mlp_down_proj.bits, lw.mlp_down_proj.half_k, true,
+                work_union_, work_bytes_, size_t(26) * 1024 * 1024, stream_);
+        } else if (use_h3_mlp) {
+            ops::swiglu_guad_had_f16(
+                mlp_gate_f16_, mlp_up_f16_,
+                lw.mlp_gate_proj.svh, lw.mlp_up_proj.svh, lw.mlp_down_proj.suh,
+                a_had_f16_, m, I, stream_);
+            run_linear(lw.mlp_down_proj, a_had_f16_, branch_f32_, I, H, true, true);
+        } else if (fuse_down_had) {
+            ops::swiglu_had_f16(
+                mlp_gate_f16_, mlp_up_f16_, lw.mlp_down_proj.suh,
+                a_had_f16_, m, I, stream_);
+            run_linear(lw.mlp_down_proj, a_had_f16_, branch_f32_, I, H, true, true);
+        } else {
+            ops::swiglu_f16(mlp_gate_f16_, mlp_up_f16_, mlp_gate_f16_, m * I, stream_);
+            run_linear(lw.mlp_down_proj, mlp_gate_f16_, branch_f32_, I, H, true, false);
+        }
 
         if (li + 1 < cfg_.num_hidden_layers) {
-            ops::rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
-                x_f32_, branch_f32_, lw.post_ffn_ln, weights_.layers[li + 1].input_ln, h_f16_,
-                m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+            if (fuse_had_mgemm) {
+                const LayerWeights& lwn = weights_.layers[li + 1];
+                ops::rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16(
+                    x_f32_, branch_f32_, lw.post_ffn_ln, lwn.input_ln, h_f16_, a_had_f16_,
+                    lwn.q_proj.suh, lwn.k_proj.suh, lwn.v_proj.suh, lwn.attn_gate_proj.suh, 4,
+                    m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+            } else {
+                ops::rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
+                    x_f32_, branch_f32_, lw.post_ffn_ln, weights_.layers[li + 1].input_ln, h_f16_,
+                    m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+            }
         } else if (fuse_final_norm) {
-            ops::rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
-                x_f32_, branch_f32_, lw.post_ffn_ln, weights_.final_norm, h_f16_,
-                m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+            if (fuse_had_mgemm) {
+                ops::rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16(
+                    x_f32_, branch_f32_, lw.post_ffn_ln, weights_.final_norm, nullptr, a_had_f16_,
+                    weights_.lm_head.suh, nullptr, nullptr, nullptr, 1,
+                    m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+            } else {
+                ops::rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
+                    x_f32_, branch_f32_, lw.post_ffn_ln, weights_.final_norm, h_f16_,
+                    m, H, cfg_.post_norm_eps, cfg_.rms_norm_eps, stream_);
+            }
         } else {
             ops::rmsnorm_f32_resid_add(x_f32_, branch_f32_, lw.post_ffn_ln, m, H, cfg_.post_norm_eps, stream_);
         }
@@ -545,12 +645,15 @@ int32_t MuseGlimmerEngine::compute_last_logits(
     }
 
     const float* last_x = x_f32_ + static_cast<size_t>(last_row_idx) * H;
-    ops::rmsnorm_f32_to_f16(last_x, weights_.final_norm, h_f16_, 1, H, cfg_.rms_norm_eps, stream_);
+    ops::rmsnorm_f32_to_f16_had(
+        last_x, weights_.final_norm, nullptr, a_had_f16_,
+        weights_.lm_head.suh, nullptr, nullptr, nullptr, 1,
+        1, H, cfg_.rms_norm_eps, stream_);
 
     exl3::exl3_gemm_launch(
-        h_f16_, weights_.lm_head.trellis, logits_f32_, 1, H, Npad,
+        a_had_f16_, weights_.lm_head.trellis, logits_f32_, 1, H, Npad,
         weights_.lm_head.bits, weights_.lm_head.half_k, true,
-        weights_.lm_head.suh, a_had_f16_, weights_.lm_head.svh, exl3_locks_, stream_);
+        weights_.lm_head.suh, a_had_f16_, weights_.lm_head.svh, exl3_locks_, stream_, true);
 
     ops::logits_softcap_topk(
         logits_f32_, 1, Npad, cfg_.vocab_size, cfg_.output_multiplier,
@@ -599,13 +702,40 @@ int32_t MuseGlimmerEngine::prefill(
     int offset = 0;
     size_t span_idx = 0;
 
+    struct L2WindowGuard {
+        cudaStream_t stream;
+        bool active;
+        L2WindowGuard(cudaStream_t s, void* base_ptr, size_t num_bytes, bool enable)
+            : stream(s), active(enable) {
+            if (active) {
+                cudaStreamAttrValue attr{};
+                attr.accessPolicyWindow.base_ptr = base_ptr;
+                attr.accessPolicyWindow.num_bytes = num_bytes;
+                attr.accessPolicyWindow.hitRatio = 1.0f;
+                attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+                attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+                (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+            }
+        }
+        ~L2WindowGuard() {
+            if (active) {
+                cudaStreamAttrValue reset{};
+                reset.accessPolicyWindow.num_bytes = 0;
+                (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &reset);
+            }
+        }
+    };
+    L2WindowGuard l2_guard(stream_, work_union_,
+                           std::min(work_bytes_, size_t(30) * 1024 * 1024),
+                           total >= prefill_recon_threshold_);
+
     while (offset < total) {
         const int chunk_m = std::min(kMaxUbatch, total - offset);
         const bool is_last_chunk = (offset + chunk_m == total);
 
         CUDA_CHECK(cudaEventSynchronize(params_copied_ev_));
         h_params_->m = chunk_m;
-        h_params_->committed_len = committed_len_;
+        h_params_->committed_len = (chunk_m < 256) ? (committed_len_ + chunk_m) : committed_len_;
         h_params_->sliding_window = cfg_.sliding_window;
         h_params_->lora_row_start = -1;
         h_params_->use_in_flight_kv = 0;
@@ -711,10 +841,11 @@ void MuseGlimmerEngine::run_spec_forward_body(int m, int topk_k) {
 
     ops::embed_bf16_to_f32_rmsnorm(embed_stage_bf16_, x_f32_, m, H, cfg_.rms_norm_eps, stream_);
     forward_layers(m, false, true);
+    const bool lm_prerot = (m <= 16);
     exl3::exl3_gemm_launch(
-        h_f16_, weights_.lm_head.trellis, logits_f32_, m, H, Npad,
+        lm_prerot ? a_had_f16_ : h_f16_, weights_.lm_head.trellis, logits_f32_, m, H, Npad,
         weights_.lm_head.bits, weights_.lm_head.half_k, true,
-        weights_.lm_head.suh, a_had_f16_, weights_.lm_head.svh, exl3_locks_, stream_);
+        weights_.lm_head.suh, a_had_f16_, weights_.lm_head.svh, exl3_locks_, stream_, lm_prerot);
     ops::logits_softcap_topk(
         logits_f32_, m, Npad, cfg_.vocab_size, cfg_.output_multiplier,
         cfg_.final_logit_softcapping, topk_k, false,

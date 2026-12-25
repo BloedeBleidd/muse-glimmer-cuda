@@ -8,6 +8,12 @@
 namespace mge::ops {
 
 /**
+ * @brief Configures preferred shared-memory attributes on FlashAttention-2 prefill kernels.
+ * Must be called once outside CUDA Graph capture.
+ */
+void init_attention_prefill_attrs();
+
+/**
  * @brief Runs tiled Tensor-Core FlashAttention-2 prefill over the hybrid SWA or global paged KV cache.
  * @param q_f16 Query tensor `[m_launch, n_q_heads * head_dim]` in FP16.
  * @param kv Hybrid KV cache device view.

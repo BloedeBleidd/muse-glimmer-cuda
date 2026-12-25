@@ -6,7 +6,7 @@
 #include "exl3_kernel_map.cuh"
 
 #ifndef EXL3_GEMM_H_ACC
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ >= 1200)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
@@ -42,7 +42,7 @@ void exl3_gemm_kernel_inner
     const int sh_b_stage_size = TILEBLOCKS_K * TILEBLOCKS_N * TILE_U16;
     const int sh_c_size = MAX
     (
-        4 * EXL3_GEMM_BASE_THREADS * FRAGS_N_PER_WARP * TILEBLOCKS_M,
+        TILEBLOCKS_K > 1 ? 4 * EXL3_GEMM_BASE_THREADS * FRAGS_N_PER_WARP * TILEBLOCKS_M : 0,
         shmem_out_had ? TILESIZE_N * TILESIZE_M : 0
     );
 
@@ -816,7 +816,7 @@ void exl3_gemm_kernel_inner
         }
     };
 
-    auto reduce = [&] ()
+    auto flush_h_acc = [&] ()
     {
         #if EXL3_GEMM_H_ACC
             if constexpr (TILEBLOCKS_M == 1)
@@ -828,6 +828,7 @@ void exl3_gemm_kernel_inner
                     float2 f1 = __half22float2(frag_c_h[0][n][1]);
                     frag_c[0][n][0] += f0.x; frag_c[0][n][1] += f0.y;
                     frag_c[0][n][2] += f1.x; frag_c[0][n][3] += f1.y;
+                    frag_c_h[0][n] = {};
                 }
             }
             else
@@ -841,9 +842,15 @@ void exl3_gemm_kernel_inner
                         float2 f1 = __half22float2(frag_c_h[m][n][1]);
                         frag_c[m][n][0] += f0.x; frag_c[m][n][1] += f0.y;
                         frag_c[m][n][2] += f1.x; frag_c[m][n][3] += f1.y;
+                        frag_c_h[m][n] = {};
                     }
             }
         #endif
+    };
+
+    auto reduce = [&] ()
+    {
+        flush_h_acc();
 
         threadblock_reduce();
 

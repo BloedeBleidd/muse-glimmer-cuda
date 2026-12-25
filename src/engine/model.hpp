@@ -166,7 +166,7 @@ private:
     int committed_len_ = 0;
     int splits_swa_ = 16;
     int splits_global_ = 35;
-    int prefill_recon_threshold_ = 64;
+    int prefill_recon_threshold_ = 32;
 
     cudaStream_t stream_ = nullptr;
 
@@ -174,6 +174,7 @@ private:
     int32_t* d_swa_idx_ = nullptr;
     int32_t* d_global_idx_ = nullptr;
     double* d_rope_inv_freq_ = nullptr;
+    float2* d_rope_cos_sin_ = nullptr;
 
     void* scratch_pool_ = nullptr;
     size_t scratch_bytes_ = 0;

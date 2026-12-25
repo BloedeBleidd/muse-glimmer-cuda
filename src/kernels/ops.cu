@@ -318,6 +318,205 @@ __global__ void rmsnorm_f32_resid_add_and_next_rmsnorm_f16_kernel(
     }
 }
 
+__device__ __forceinline__ void had128_warp_suh_store(
+    half2 h01,
+    half2 h23,
+    const half* __restrict__ suh,
+    half* __restrict__ out_had,
+    int row,
+    int s,
+    int m,
+    int hidden,
+    int vec_idx,
+    int lane
+) {
+    constexpr float kInvSqrt128 = 0.088388347648f;
+    const uint2 su = reinterpret_cast<const uint2*>(suh)[vec_idx];
+    const half2* s2 = reinterpret_cast<const half2*>(&su);
+    const half2 a0 = __hmul2(h01, s2[0]);
+    const half2 a1 = __hmul2(h23, s2[1]);
+    const float v0 = __half2float(__low2half(a0));
+    const float v1 = __half2float(__high2half(a0));
+    const float v2 = __half2float(__low2half(a1));
+    const float v3 = __half2float(__high2half(a1));
+    const float x0 = v0 + v1;
+    const float d0 = v0 - v1;
+    const float x1 = v2 + v3;
+    const float d1 = v2 - v3;
+    float r0 = x0 + x1;
+    float r1 = d0 + d1;
+    float r2 = x0 - x1;
+    float r3 = d0 - d1;
+    #pragma unroll
+    for (int sh = 1; sh < 32; sh <<= 1) {
+        const float sign = (lane & sh) ? -1.0f : 1.0f;
+        r0 = fmaf(r0, sign, __shfl_xor_sync(0xffffffffu, r0, sh));
+        r1 = fmaf(r1, sign, __shfl_xor_sync(0xffffffffu, r1, sh));
+        r2 = fmaf(r2, sign, __shfl_xor_sync(0xffffffffu, r2, sh));
+        r3 = fmaf(r3, sign, __shfl_xor_sync(0xffffffffu, r3, sh));
+    }
+    const half2 rh0 = __floats2half2_rn(r0 * kInvSqrt128, r1 * kInvSqrt128);
+    const half2 rh1 = __floats2half2_rn(r2 * kInvSqrt128, r3 * kInvSqrt128);
+    uint2 out_u;
+    out_u.x = *reinterpret_cast<const uint32_t*>(&rh0);
+    out_u.y = *reinterpret_cast<const uint32_t*>(&rh1);
+    reinterpret_cast<uint2*>(out_had + (static_cast<size_t>(s) * m + row) * hidden)[vec_idx] = out_u;
+}
+
+template <int THREADS, int NUM_SUH, bool WRITE_RAW>
+__global__ void rmsnorm_f32_to_f16_had_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w_eff,
+    half* __restrict__ out_raw,
+    half* __restrict__ out_had,
+    const half* __restrict__ suh0,
+    const half* __restrict__ suh1,
+    const half* __restrict__ suh2,
+    const half* __restrict__ suh3,
+    int m,
+    int hidden,
+    float eps
+) {
+    const int row = blockIdx.x;
+    const int vec_n = hidden >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * hidden);
+    const float4* w4 = reinterpret_cast<const float4*>(w_eff);
+    half2* out2 = WRITE_RAW ? reinterpret_cast<half2*>(out_raw + static_cast<size_t>(row) * hidden) : nullptr;
+
+    float4 v_reg[4];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + k * THREADS;
+        if (i < vec_n) {
+            const float4 v = src4[i];
+            v_reg[k] = v;
+            sum_sq = fmaf(v.x, v.x, sum_sq);
+            sum_sq = fmaf(v.y, v.y, sum_sq);
+            sum_sq = fmaf(v.z, v.z, sum_sq);
+            sum_sq = fmaf(v.w, v.w, sum_sq);
+        }
+    }
+    const float total = block_reduce_sum<THREADS>(sum_sq);
+    const float inv_rms = rsqrtf(total / static_cast<float>(hidden) + eps);
+    const int lane = threadIdx.x & 31;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + k * THREADS;
+        if (i < vec_n) {
+            const float4 v = v_reg[k];
+            const float4 w = w4[i];
+            const half2 h01 = __floats2half2_rn(v.x * inv_rms * w.x, v.y * inv_rms * w.y);
+            const half2 h23 = __floats2half2_rn(v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+            if constexpr (WRITE_RAW) {
+                out2[2 * i + 0] = h01;
+                out2[2 * i + 1] = h23;
+            }
+            had128_warp_suh_store(h01, h23, suh0, out_had, row, 0, m, hidden, i, lane);
+            if constexpr (NUM_SUH >= 2) {
+                had128_warp_suh_store(h01, h23, suh1, out_had, row, 1, m, hidden, i, lane);
+            }
+            if constexpr (NUM_SUH >= 4) {
+                had128_warp_suh_store(h01, h23, suh2, out_had, row, 2, m, hidden, i, lane);
+                had128_warp_suh_store(h01, h23, suh3, out_had, row, 3, m, hidden, i, lane);
+            }
+        }
+    }
+}
+
+template <int THREADS, int NUM_SUH, bool WRITE_RAW>
+__global__ void rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ branch,
+    const float* __restrict__ w_post,
+    const float* __restrict__ w_next,
+    half* __restrict__ out_next,
+    half* __restrict__ out_had,
+    const half* __restrict__ suh0,
+    const half* __restrict__ suh1,
+    const half* __restrict__ suh2,
+    const half* __restrict__ suh3,
+    int m,
+    int hidden,
+    float eps_post,
+    float eps_next
+) {
+    const int row = blockIdx.x;
+    const int vec_n = hidden >> 2;
+    float4* dst4 = reinterpret_cast<float4*>(x + static_cast<size_t>(row) * hidden);
+    const float4* b4 = reinterpret_cast<const float4*>(branch + static_cast<size_t>(row) * hidden);
+    const float4* wp4 = reinterpret_cast<const float4*>(w_post);
+    const float4* wn4 = reinterpret_cast<const float4*>(w_next);
+    half2* out2 = WRITE_RAW ? reinterpret_cast<half2*>(out_next + static_cast<size_t>(row) * hidden) : nullptr;
+
+    float4 b_reg[4];
+    float sum_sq_post = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + k * THREADS;
+        if (i < vec_n) {
+            const float4 v = b4[i];
+            b_reg[k] = v;
+            sum_sq_post = fmaf(v.x, v.x, sum_sq_post);
+            sum_sq_post = fmaf(v.y, v.y, sum_sq_post);
+            sum_sq_post = fmaf(v.z, v.z, sum_sq_post);
+            sum_sq_post = fmaf(v.w, v.w, sum_sq_post);
+        }
+    }
+    const float total_post = block_reduce_sum<THREADS>(sum_sq_post);
+    const float inv_rms_post = rsqrtf(total_post / static_cast<float>(hidden) + eps_post);
+    __syncthreads();
+
+    float4 x_reg[4];
+    float sum_sq_next = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + k * THREADS;
+        if (i < vec_n) {
+            const float4 b = b_reg[k];
+            const float4 wp = wp4[i];
+            float4 xd = dst4[i];
+            xd.x += b.x * inv_rms_post * wp.x;
+            xd.y += b.y * inv_rms_post * wp.y;
+            xd.z += b.z * inv_rms_post * wp.z;
+            xd.w += b.w * inv_rms_post * wp.w;
+            dst4[i] = xd;
+            x_reg[k] = xd;
+            sum_sq_next = fmaf(xd.x, xd.x, sum_sq_next);
+            sum_sq_next = fmaf(xd.y, xd.y, sum_sq_next);
+            sum_sq_next = fmaf(xd.z, xd.z, sum_sq_next);
+            sum_sq_next = fmaf(xd.w, xd.w, sum_sq_next);
+        }
+    }
+    const float total_next = block_reduce_sum<THREADS>(sum_sq_next);
+    const float inv_rms_next = rsqrtf(total_next / static_cast<float>(hidden) + eps_next);
+    const int lane = threadIdx.x & 31;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = threadIdx.x + k * THREADS;
+        if (i < vec_n) {
+            const float4 xv = x_reg[k];
+            const float4 wn = wn4[i];
+            const half2 h01 = __floats2half2_rn(xv.x * inv_rms_next * wn.x, xv.y * inv_rms_next * wn.y);
+            const half2 h23 = __floats2half2_rn(xv.z * inv_rms_next * wn.z, xv.w * inv_rms_next * wn.w);
+            if constexpr (WRITE_RAW) {
+                out2[2 * i + 0] = h01;
+                out2[2 * i + 1] = h23;
+            }
+            had128_warp_suh_store(h01, h23, suh0, out_had, row, 0, m, hidden, i, lane);
+            if constexpr (NUM_SUH >= 2) {
+                had128_warp_suh_store(h01, h23, suh1, out_had, row, 1, m, hidden, i, lane);
+            }
+            if constexpr (NUM_SUH >= 4) {
+                had128_warp_suh_store(h01, h23, suh2, out_had, row, 2, m, hidden, i, lane);
+                had128_warp_suh_store(h01, h23, suh3, out_had, row, 3, m, hidden, i, lane);
+            }
+        }
+    }
+}
+
 __global__ void mul_sigmoid_f16_kernel(
     const half* __restrict__ attn_out,
     const half* __restrict__ gate,
@@ -400,6 +599,141 @@ __global__ void swiglu_f16_vec8_kernel(
     }
 }
 
+__global__ void swiglu_had_f16_kernel(
+    const half2* __restrict__ gate,
+    const half2* __restrict__ up,
+    const half2* __restrict__ suh,
+    half2* __restrict__ out_had,
+    int width_h2
+) {
+    constexpr float kInvSqrt128 = 0.088388347648f;
+    const int row = blockIdx.y;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk = blockIdx.x * 4 + wid;
+    const int col_h2 = blk * 64 + lane * 2;
+    if (col_h2 >= width_h2) return;
+
+    const size_t off = static_cast<size_t>(row) * width_h2 + col_h2;
+    const half2 g0 = gate[off + 0];
+    const half2 g1 = gate[off + 1];
+    const half2 u0 = up[off + 0];
+    const half2 u1 = up[off + 1];
+    const half2 s0 = suh[col_h2 + 0];
+    const half2 s1 = suh[col_h2 + 1];
+
+    const float2 gf0 = __half22float2(g0);
+    const float2 gf1 = __half22float2(g1);
+    const float2 uf0 = __half22float2(u0);
+    const float2 uf1 = __half22float2(u1);
+    half2 a0 = __floats2half2_rn(
+        (gf0.x / (1.0f + expf(-gf0.x))) * uf0.x,
+        (gf0.y / (1.0f + expf(-gf0.y))) * uf0.y);
+    half2 a1 = __floats2half2_rn(
+        (gf1.x / (1.0f + expf(-gf1.x))) * uf1.x,
+        (gf1.y / (1.0f + expf(-gf1.y))) * uf1.y);
+    a0 = __hmul2(a0, s0);
+    a1 = __hmul2(a1, s1);
+
+    const float v0 = __half2float(__low2half(a0));
+    const float v1 = __half2float(__high2half(a0));
+    const float v2 = __half2float(__low2half(a1));
+    const float v3 = __half2float(__high2half(a1));
+    const float x0 = v0 + v1;
+    const float d0 = v0 - v1;
+    const float x1 = v2 + v3;
+    const float d1 = v2 - v3;
+    float h0 = x0 + x1;
+    float h1 = d0 + d1;
+    float h2 = x0 - x1;
+    float h3 = d0 - d1;
+    #pragma unroll
+    for (int i = 1; i < 32; i <<= 1) {
+        const float sign = (lane & i) ? -1.0f : 1.0f;
+        h0 = fmaf(h0, sign, __shfl_xor_sync(0xffffffffu, h0, i));
+        h1 = fmaf(h1, sign, __shfl_xor_sync(0xffffffffu, h1, i));
+        h2 = fmaf(h2, sign, __shfl_xor_sync(0xffffffffu, h2, i));
+        h3 = fmaf(h3, sign, __shfl_xor_sync(0xffffffffu, h3, i));
+    }
+    out_had[off + 0] = __floats2half2_rn(h0 * kInvSqrt128, h1 * kInvSqrt128);
+    out_had[off + 1] = __floats2half2_rn(h2 * kInvSqrt128, h3 * kInvSqrt128);
+}
+
+__device__ __forceinline__ void had128_h2_pair_warp(
+    half2& a0,
+    half2& a1,
+    int lane
+) {
+    constexpr float kInvSqrt128 = 0.088388347648f;
+    const float v0 = __half2float(__low2half(a0));
+    const float v1 = __half2float(__high2half(a0));
+    const float v2 = __half2float(__low2half(a1));
+    const float v3 = __half2float(__high2half(a1));
+    const float x0 = v0 + v1;
+    const float d0 = v0 - v1;
+    const float x1 = v2 + v3;
+    const float d1 = v2 - v3;
+    float h0 = x0 + x1;
+    float h1 = d0 + d1;
+    float h2 = x0 - x1;
+    float h3 = d0 - d1;
+    #pragma unroll
+    for (int i = 1; i < 32; i <<= 1) {
+        const float sign = (lane & i) ? -1.0f : 1.0f;
+        h0 = fmaf(h0, sign, __shfl_xor_sync(0xffffffffu, h0, i));
+        h1 = fmaf(h1, sign, __shfl_xor_sync(0xffffffffu, h1, i));
+        h2 = fmaf(h2, sign, __shfl_xor_sync(0xffffffffu, h2, i));
+        h3 = fmaf(h3, sign, __shfl_xor_sync(0xffffffffu, h3, i));
+    }
+    a0 = __floats2half2_rn(h0 * kInvSqrt128, h1 * kInvSqrt128);
+    a1 = __floats2half2_rn(h2 * kInvSqrt128, h3 * kInvSqrt128);
+}
+
+__global__ void swiglu_guad_had_f16_kernel(
+    const half2* __restrict__ gate_raw,
+    const half2* __restrict__ up_raw,
+    const half2* __restrict__ svh_gate,
+    const half2* __restrict__ svh_up,
+    const half2* __restrict__ suh_down,
+    half2* __restrict__ out_had,
+    int width_h2
+) {
+    const int row = blockIdx.y;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk = blockIdx.x * 4 + wid;
+    const int col_h2 = blk * 64 + lane * 2;
+    if (col_h2 >= width_h2) return;
+
+    const size_t off = static_cast<size_t>(row) * width_h2 + col_h2;
+    half2 g0 = gate_raw[off + 0];
+    half2 g1 = gate_raw[off + 1];
+    half2 u0 = up_raw[off + 0];
+    half2 u1 = up_raw[off + 1];
+    had128_h2_pair_warp(g0, g1, lane);
+    had128_h2_pair_warp(u0, u1, lane);
+    g0 = __hmul2(g0, svh_gate[col_h2 + 0]);
+    g1 = __hmul2(g1, svh_gate[col_h2 + 1]);
+    u0 = __hmul2(u0, svh_up[col_h2 + 0]);
+    u1 = __hmul2(u1, svh_up[col_h2 + 1]);
+
+    const float2 gf0 = __half22float2(g0);
+    const float2 gf1 = __half22float2(g1);
+    const float2 uf0 = __half22float2(u0);
+    const float2 uf1 = __half22float2(u1);
+    half2 a0 = __floats2half2_rn(
+        (gf0.x / (1.0f + expf(-gf0.x))) * uf0.x,
+        (gf0.y / (1.0f + expf(-gf0.y))) * uf0.y);
+    half2 a1 = __floats2half2_rn(
+        (gf1.x / (1.0f + expf(-gf1.x))) * uf1.x,
+        (gf1.y / (1.0f + expf(-gf1.y))) * uf1.y);
+    a0 = __hmul2(a0, suh_down[col_h2 + 0]);
+    a1 = __hmul2(a1, suh_down[col_h2 + 1]);
+    had128_h2_pair_warp(a0, a1, lane);
+    out_had[off + 0] = a0;
+    out_had[off + 1] = a1;
+}
+
 template <int THREADS, int K_MAX, bool WRITE_BACK>
 __global__ void logits_softcap_topk_small_kernel(
     float* __restrict__ logits,
@@ -429,11 +763,7 @@ __global__ void logits_softcap_topk_small_kernel(
         ti[k] = 0x7fffffff;
     }
 
-    for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
-        const float v = softcap * tanhf(row_logits[i] * pre);
-        if constexpr (WRITE_BACK) {
-            row_logits[i] = v;
-        }
+    auto push_cand = [&](float v, int32_t i) {
         if (v > tv[K_MAX - 1] || (v == tv[K_MAX - 1] && i < ti[K_MAX - 1])) {
             int pos = K_MAX - 1;
             while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && i < ti[pos - 1]))) {
@@ -443,6 +773,31 @@ __global__ void logits_softcap_topk_small_kernel(
             }
             tv[pos] = v;
             ti[pos] = i;
+        }
+    };
+
+    if constexpr (!WRITE_BACK) {
+        if ((vocab_size & 3) == 0 && ((row_stride & 3) == 0)) {
+            const int vec_n = vocab_size >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_logits);
+            for (int i4 = threadIdx.x; i4 < vec_n; i4 += THREADS) {
+                const float4 raw = __ldcs(row4 + i4);
+                const int base = i4 << 2;
+                push_cand(softcap * tanhf(raw.x * pre), base + 0);
+                push_cand(softcap * tanhf(raw.y * pre), base + 1);
+                push_cand(softcap * tanhf(raw.z * pre), base + 2);
+                push_cand(softcap * tanhf(raw.w * pre), base + 3);
+            }
+        } else {
+            for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
+                push_cand(softcap * tanhf(row_logits[i] * pre), i);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
+            const float v = softcap * tanhf(row_logits[i] * pre);
+            row_logits[i] = v;
+            push_cand(v, i);
         }
     }
 
@@ -711,11 +1066,19 @@ void init_kernel_attrs() {
         set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_to_f16_kernel<512>));
         set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_resid_add_kernel<512>));
         set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_resid_add_and_next_rmsnorm_f16_kernel<512>));
+        set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_to_f16_had_kernel<512, 1, false>));
+        set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_to_f16_had_kernel<512, 4, true>));
+        set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel<512, 1, false>));
+        set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel<512, 2, false>));
+        set_max_sh(reinterpret_cast<const void*>(rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel<512, 4, true>));
         set_max_sh(reinterpret_cast<const void*>(mul_sigmoid_f16_kernel));
         set_max_sh(reinterpret_cast<const void*>(mul_sigmoid_f16_vec8_kernel));
         set_max_sh(reinterpret_cast<const void*>(swiglu_f16_kernel));
         set_max_sh(reinterpret_cast<const void*>(swiglu_f16_vec8_kernel));
+        set_max_sh(reinterpret_cast<const void*>(swiglu_had_f16_kernel));
+        set_max_sh(reinterpret_cast<const void*>(swiglu_guad_had_f16_kernel));
         set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_kernel<512, 8, false>));
+        set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_kernel<1024, 8, false>));
         set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_kernel<512, 8, true>));
         set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_hist_kernel<512>));
     });
@@ -743,6 +1106,36 @@ void rmsnorm_f32_to_f16(
     cudaStream_t stream
 ) {
     rmsnorm_f32_to_f16_kernel<512><<<m, 512, 0, stream>>>(x_f32, w_eff_f32, out_f16, hidden, eps);
+    CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void rmsnorm_f32_to_f16_had(
+    const float* x_f32,
+    const float* w_eff_f32,
+    half* out_f16,
+    half* out_had_f16,
+    const half* suh0,
+    const half* suh1,
+    const half* suh2,
+    const half* suh3,
+    int num_suh,
+    int m,
+    int hidden,
+    float eps,
+    cudaStream_t stream
+) {
+    if ((hidden & 127) != 0 || (hidden >> 2) > 4 * 512) {
+        throw std::runtime_error("rmsnorm_f32_to_f16_had: unsupported hidden size");
+    }
+    if (num_suh == 1 && !out_f16) {
+        rmsnorm_f32_to_f16_had_kernel<512, 1, false><<<m, 512, 0, stream>>>(
+            x_f32, w_eff_f32, nullptr, out_had_f16, suh0, nullptr, nullptr, nullptr, m, hidden, eps);
+    } else if (num_suh == 4 && out_f16) {
+        rmsnorm_f32_to_f16_had_kernel<512, 4, true><<<m, 512, 0, stream>>>(
+            x_f32, w_eff_f32, out_f16, out_had_f16, suh0, suh1, suh2, suh3, m, hidden, eps);
+    } else {
+        throw std::runtime_error("rmsnorm_f32_to_f16_had: unsupported (num_suh, out_f16) combination");
+    }
     CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -779,6 +1172,45 @@ void rmsnorm_f32_resid_add_and_next_rmsnorm_f16(
     }
     rmsnorm_f32_resid_add(x_f32, branch_f32, w_post_f32, m, hidden, eps_post, stream);
     rmsnorm_f32_to_f16(x_f32, w_next_f32, out_next_f16, m, hidden, eps_next, stream);
+}
+
+void rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16(
+    float* x_f32,
+    const float* branch_f32,
+    const float* w_post_f32,
+    const float* w_next_f32,
+    half* out_next_f16,
+    half* out_had_f16,
+    const half* suh0,
+    const half* suh1,
+    const half* suh2,
+    const half* suh3,
+    int num_suh,
+    int m,
+    int hidden,
+    float eps_post,
+    float eps_next,
+    cudaStream_t stream
+) {
+    if ((hidden & 127) != 0 || (hidden >> 2) > 4 * 512) {
+        throw std::runtime_error("rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16: unsupported hidden size");
+    }
+    if (num_suh == 1 && !out_next_f16) {
+        rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel<512, 1, false><<<m, 512, 0, stream>>>(
+            x_f32, branch_f32, w_post_f32, w_next_f32, nullptr, out_had_f16,
+            suh0, nullptr, nullptr, nullptr, m, hidden, eps_post, eps_next);
+    } else if (num_suh == 2 && !out_next_f16) {
+        rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel<512, 2, false><<<m, 512, 0, stream>>>(
+            x_f32, branch_f32, w_post_f32, w_next_f32, nullptr, out_had_f16,
+            suh0, suh1, nullptr, nullptr, m, hidden, eps_post, eps_next);
+    } else if (num_suh == 4 && out_next_f16) {
+        rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16_kernel<512, 4, true><<<m, 512, 0, stream>>>(
+            x_f32, branch_f32, w_post_f32, w_next_f32, out_next_f16, out_had_f16,
+            suh0, suh1, suh2, suh3, m, hidden, eps_post, eps_next);
+    } else {
+        throw std::runtime_error("rmsnorm_f32_resid_add_and_next_rmsnorm_had_f16: unsupported (num_suh, out_next_f16)");
+    }
+    CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void mul_sigmoid_f16(
@@ -829,6 +1261,58 @@ void swiglu_f16(
     CUDA_CHECK(cudaPeekAtLastError());
 }
 
+void swiglu_had_f16(
+    const half* gate_f16,
+    const half* up_f16,
+    const half* suh_f16,
+    half* out_had_f16,
+    int m,
+    int width,
+    cudaStream_t stream
+) {
+    if (m <= 0 || width <= 0) return;
+    if ((width & 127) != 0) {
+        throw std::runtime_error("swiglu_had_f16 requires width multiple of 128");
+    }
+    const int blocks_n = width >> 7;
+    const dim3 grid((blocks_n + 3) / 4, m);
+    swiglu_had_f16_kernel<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const half2*>(gate_f16),
+        reinterpret_cast<const half2*>(up_f16),
+        reinterpret_cast<const half2*>(suh_f16),
+        reinterpret_cast<half2*>(out_had_f16),
+        width >> 1);
+    CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void swiglu_guad_had_f16(
+    const half* gate_raw_f16,
+    const half* up_raw_f16,
+    const half* svh_gate_f16,
+    const half* svh_up_f16,
+    const half* suh_down_f16,
+    half* out_had_f16,
+    int m,
+    int width,
+    cudaStream_t stream
+) {
+    if (m <= 0 || width <= 0) return;
+    if ((width & 127) != 0) {
+        throw std::runtime_error("swiglu_guad_had_f16 requires width multiple of 128");
+    }
+    const int blocks_n = width >> 7;
+    const dim3 grid((blocks_n + 3) / 4, m);
+    swiglu_guad_had_f16_kernel<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const half2*>(gate_raw_f16),
+        reinterpret_cast<const half2*>(up_raw_f16),
+        reinterpret_cast<const half2*>(svh_gate_f16),
+        reinterpret_cast<const half2*>(svh_up_f16),
+        reinterpret_cast<const half2*>(suh_down_f16),
+        reinterpret_cast<half2*>(out_had_f16),
+        width >> 1);
+    CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void logits_softcap_topk(
     float* logits_f32,
     int m_rows,
@@ -852,7 +1336,7 @@ void logits_softcap_topk(
                 logits_f32, row_stride, vocab_size, output_multiplier, softcap,
                 topk_k, d_topk_ids, d_topk_vals);
         } else {
-            logits_softcap_topk_small_kernel<512, 8, false><<<m_rows, 512, 0, stream>>>(
+            logits_softcap_topk_small_kernel<1024, 8, false><<<m_rows, 1024, 0, stream>>>(
                 logits_f32, row_stride, vocab_size, output_multiplier, softcap,
                 topk_k, d_topk_ids, d_topk_vals);
         }

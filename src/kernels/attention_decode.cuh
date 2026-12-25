@@ -35,6 +35,9 @@ void init_attention_decode_attrs();
  * @param num_splits Number of Split-K partitions (`<= kMaxSplits`).
  * @param stream CUDA stream for launch.
  * @param gate_f16 Optional attention gate tensor; if non-null, fuses `sigmoid(gate) * attn_out` in reduction.
+ * @param o_proj_suh Optional `o_proj` input Hadamard scale vector `[n_q_heads * head_dim]`.
+ * @param a_had_f16 Optional rotated output buffer receiving `had128(out_f16 * o_proj_suh)` when both pointers are non-null.
+ * @param q_row_off Starting row offset within `q_f16`, `gate_f16`, `out_f16`, and `d_params->pos[]` for sliced calls.
  */
 void attention_decode_splitk(
     const half* q_f16,
@@ -52,7 +55,10 @@ void attention_decode_splitk(
     float sm_scale,
     int num_splits,
     cudaStream_t stream,
-    const half* gate_f16 = nullptr
+    const half* gate_f16 = nullptr,
+    const half* o_proj_suh = nullptr,
+    half* a_had_f16 = nullptr,
+    int q_row_off = 0
 );
 
 }

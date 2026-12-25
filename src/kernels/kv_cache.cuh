@@ -162,6 +162,24 @@ __device__ __forceinline__ uint4 asym_int4_dequant_u32_to_half8(uint32_t word, h
 void init_kernel_attrs();
 
 /**
+ * @brief Precomputes `(sin, cos)` NEOX RoPE pairs once per active row in FP64.
+ * @param d_rope_inv_freq Device inverse frequency table `[head_dim / 2]` in FP64.
+ * @param d_rope_cos_sin Output device table `[m_launch, head_dim / 2]` storing `(sin, cos)` pairs.
+ * @param d_params Device step parameter block providing `m` and `pos[]`.
+ * @param m_launch Launch row bound matching the active batch size.
+ * @param head_dim Per-head dimension (128).
+ * @param stream CUDA stream for launch.
+ */
+void precompute_rope_cos_sin(
+    const double* d_rope_inv_freq,
+    float2* d_rope_cos_sin,
+    const DeviceStepParams* d_params,
+    int m_launch,
+    int head_dim,
+    cudaStream_t stream
+);
+
+/**
  * @brief Applies per-head Q/K RMSNorm, optional NEOX RoPE, and writes K/V into committed or in-flight cache.
  * @param q_f16 Query tensor `[m, n_q_heads * head_dim]` updated in place.
  * @param k_in_f16 Key input tensor `[m, n_kv_heads * head_dim]`.
@@ -175,8 +193,8 @@ void init_kernel_attrs();
  * @param n_kv_heads Key/value head count.
  * @param head_dim Per-head dimension (128).
  * @param rms_eps Variance epsilon for Q/K RMSNorm.
- * @param apply_rope Enables NEOX split-half RoPE using `d_rope_inv_freq`.
- * @param d_rope_inv_freq Device inverse frequency table `[head_dim / 2]` in FP64.
+ * @param apply_rope Enables NEOX split-half RoPE using precomputed `d_rope_cos_sin`.
+ * @param d_rope_cos_sin Precomputed device `(sin, cos)` pairs `[m_launch, head_dim / 2]`.
  * @param stream CUDA stream for launch.
  */
 void qk_norm_rope_kv_write_hybrid(
@@ -193,7 +211,7 @@ void qk_norm_rope_kv_write_hybrid(
     int head_dim,
     float rms_eps,
     bool apply_rope,
-    const double* d_rope_inv_freq,
+    const float2* d_rope_cos_sin,
     cudaStream_t stream
 );
 

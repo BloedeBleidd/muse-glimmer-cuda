@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures")
+set(CMAKE_CUDA_ARCHITECTURES 120a-real CACHE STRING "CUDA architectures")
 
 project(muse_glimmer_server VERSION 1.0.0 LANGUAGES CXX CUDA)
 
@@ -26,18 +26,22 @@ set(EXL3_SOURCES
 )
 
 set(EXL3_CUDA_FLAGS
-    "-O3;--use_fast_math;-Xcudafe=--diag_suppress=177;-Xcudafe=--diag_suppress=20012;--compress-mode=size"
+    "-O3;--use_fast_math;--extra-device-vectorization;-Xcompiler=-O3,-march=znver4,-mtune=znver4,-fno-plt;-Xcudafe=--diag_suppress=177;-Xcudafe=--diag_suppress=20012"
 )
 set_source_files_properties(${EXL3_SOURCES} PROPERTIES COMPILE_OPTIONS "${EXL3_CUDA_FLAGS}")
 
 set(EXACT_CUDA_SOURCES
     src/kernels/ops.cu
     src/kernels/kv_cache.cu
-    src/kernels/attention_prefill.cu
-    src/kernels/attention_decode.cu
     src/kernels/solospec_lora.cu
 )
-set_source_files_properties(${EXACT_CUDA_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;--compress-mode=size")
+set_source_files_properties(${EXACT_CUDA_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;--extra-device-vectorization;-Xcompiler=-O3,-march=znver4,-mtune=znver4,-fno-plt")
+
+set(ATTN_CUDA_SOURCES
+    src/kernels/attention_prefill.cu
+    src/kernels/attention_decode.cu
+)
+set_source_files_properties(${ATTN_CUDA_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;--ftz=true;--extra-device-vectorization;-Xcompiler=-O3,-march=znver4,-mtune=znver4,-fno-plt")
 
 set(LLAMA_CPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 set(LLAMA_CPU_BUILD ${LLAMA_CPP_DIR}/build-cpu)
@@ -63,6 +67,7 @@ endforeach()
 add_library(mge_core STATIC
     ${EXL3_SOURCES}
     ${EXACT_CUDA_SOURCES}
+    ${ATTN_CUDA_SOURCES}
     src/loader/safetensors_loader.cpp
     src/loader/solospec_loader.cpp
     src/engine/model.cpp
@@ -75,7 +80,7 @@ target_include_directories(mge_core PUBLIC
     ${EXL3_DIR}
 )
 target_compile_options(mge_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver4 -mtune=znver4 -fno-plt -funroll-loops -Wall -Wextra>
 )
 target_link_libraries(mge_core PUBLIC CUDA::cudart ${CMAKE_DL_LIBS})
 
@@ -95,7 +100,7 @@ target_include_directories(muse_glimmer_server PRIVATE
     ${LLAMA_CPP_DIR}/ggml/src
 )
 target_compile_options(muse_glimmer_server PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver4 -mtune=znver4 -fno-plt -funroll-loops -Wall -Wextra>
 )
 target_link_libraries(muse_glimmer_server PRIVATE
     mge_core

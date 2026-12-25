@@ -88,6 +88,7 @@ MappedShard mmap_file(const std::string& path) {
     s.file_size = static_cast<size_t>(st.st_size);
     s.data = mmap(nullptr, s.file_size, PROT_READ, MAP_PRIVATE, s.fd, 0);
     if (s.data == MAP_FAILED) throw std::runtime_error("mmap failed: " + path);
+    (void)madvise(s.data, s.file_size, MADV_SEQUENTIAL | MADV_WILLNEED);
     return s;
 }
 

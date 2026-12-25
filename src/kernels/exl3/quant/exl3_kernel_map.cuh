@@ -155,8 +155,8 @@ __host__ __device__ constexpr int exl3_gemm_smem_bytes(
 #else
     int frags_n_per_warp = 2 * tileblocks_n / num_warps;
     int sh_a_stage_size = tilesize_m * tilesize_k;
-    int sh_c_size = 4 * EXL3_GEMM_BASE_THREADS * frags_n_per_warp * tileblocks_m;
-    if (sh_c_had > sh_c_size) sh_c_size = sh_c_had;
+    int sh_c_reduce = tileblocks_k > 1 ? 4 * EXL3_GEMM_BASE_THREADS * frags_n_per_warp * tileblocks_m : 0;
+    int sh_c_size = sh_c_reduce > sh_c_had ? sh_c_reduce : sh_c_had;
     return sh_stages * (2 * sh_a_stage_size + 2 * sh_b_stage_size) + 4 * sh_c_size;
 #endif
 }
