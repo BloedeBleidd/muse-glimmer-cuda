@@ -120,46 +120,74 @@ std::string get_image_uri_from_part(const json::Value& part) {
     return {};
 }
 
-constexpr std::string_view kImgSlotPrefix = "\x01__MGE_IMG_";
-constexpr std::string_view kImgSlotSuffix = "__\x01";
+struct PromptSegment {
+    bool is_image = false;
+    std::string text;
+    int image_index = -1;
+};
 
-std::string render_content(
+struct SegmentBuilder {
+    std::vector<PromptSegment> segs;
+
+    void append_text(std::string_view s) {
+        if (s.empty()) return;
+        if (segs.empty() || segs.back().is_image) {
+            segs.push_back(PromptSegment{false, std::string(s), -1});
+        } else {
+            segs.back().text.append(s.data(), s.size());
+        }
+    }
+
+    void append_image(int idx) {
+        segs.push_back(PromptSegment{true, {}, idx});
+    }
+
+    void append_segments(const std::vector<PromptSegment>& other) {
+        for (const auto& s : other) {
+            if (s.is_image) append_image(s.image_index);
+            else append_text(s.text);
+        }
+    }
+
+    bool empty() const {
+        for (const auto& s : segs) {
+            if (s.is_image || !s.text.empty()) return false;
+        }
+        return true;
+    }
+};
+
+void render_content_into(
     const json::Value& content,
-    const std::vector<int>& img_counts,
     size_t& img_cursor,
-    bool use_internal_slots
+    SegmentBuilder& out
 ) {
-    if (content.is_null()) return {};
-    if (content.is_string()) return esc(content.as_string());
-    if (!content.is_array()) return esc(value_to_plain_string(content));
+    if (content.is_null()) return;
+    if (content.is_string()) {
+        out.append_text(esc(content.as_string()));
+        return;
+    }
+    if (!content.is_array()) {
+        out.append_text(esc(value_to_plain_string(content)));
+        return;
+    }
 
-    std::string out;
     for (const auto& part : content.as_array()) {
         if (!part.is_object()) continue;
         std::string ptype = part.contains("type") && part.at("type").is_string()
             ? part.at("type").as_string()
             : std::string{};
         if (ptype == "image" || ptype == "input_image" || ptype == "image_url") {
-            if (use_internal_slots) {
-                out += kImgSlotPrefix;
-                out += std::to_string(img_cursor);
-                out += kImgSlotSuffix;
-            } else {
-                int n = (img_cursor < img_counts.size()) ? img_counts[img_cursor] : 1;
-                out += "<|image_start|>";
-                for (int i = 0; i < n; ++i) out += "<|patch|>";
-                out += "<|image_end|>";
-            }
+            out.append_image(static_cast<int>(img_cursor));
             ++img_cursor;
         } else if (ptype == "video" || ptype == "input_video" || ptype == "video_url") {
-            out += "<|video|>";
+            out.append_text("<|video|>");
         } else if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
             if (part.contains("text") && part.at("text").is_string()) {
-                out += esc(part.at("text").as_string());
+                out.append_text(esc(part.at("text").as_string()));
             }
         }
     }
-    return out;
 }
 
 std::string render_atem(const json::Value& tc) {
@@ -171,7 +199,11 @@ std::string render_atem(const json::Value& tc) {
         if (a.is_object()) {
             args_val = a;
         } else if (a.is_string()) {
-            args_val = json::parse(a.as_string());
+            std::string trimmed = trim_copy(a.as_string());
+            args_val = trimmed.empty() ? json::Value{json::Object{}} : json::parse(trimmed);
+            if (!args_val.is_object()) {
+                throw std::runtime_error("tool_call.function.arguments JSON string must be an object");
+            }
         } else {
             throw std::runtime_error("tool_call.function.arguments must be object or JSON string");
         }
@@ -331,43 +363,55 @@ std::string render_valid_recipients(const json::Array* tools) {
     return trim_copy(out);
 }
 
-std::string render_internal(
+std::vector<PromptSegment> render_segments(
     const json::Array& messages,
     const json::Value* tools,
     const json::Value* response_format,
-    const ChatRenderOptions& opts,
-    const std::vector<int>& img_counts,
-    bool use_internal_slots
+    const ChatRenderOptions& opts
 ) {
     const int strength = reasoning_strength_for(opts.reasoning_effort);
     const json::Array* tool_arr = (tools && tools->is_array() && !tools->as_array().empty()) ? &tools->as_array() : nullptr;
 
     size_t img_cursor = 0;
     size_t rest_start = 0;
-    std::string instructions;
+    SegmentBuilder instructions;
     bool has_instructions = false;
+    bool has_explicit_strength = false;
 
     if (!messages.empty() && messages[0].is_object() && messages[0].contains("role")) {
         const std::string& r0 = messages[0].at("role").as_string();
         if (r0 == "system" || r0 == "developer") {
-            instructions = render_content(messages[0].at("content"), img_counts, img_cursor, use_internal_slots);
-            instructions = replace_all(std::move(instructions), "Reasoning effort", "Reasoning strength");
-            instructions = replace_all(std::move(instructions), "Reasoning Effort", "Reasoning Strength");
-            instructions = replace_all(std::move(instructions), "reasoning effort", "reasoning strength");
-            instructions = replace_all(std::move(instructions), "REASONING EFFORT", "REASONING STRENGTH");
+            if (messages[0].contains("content")) {
+                render_content_into(messages[0].at("content"), img_cursor, instructions);
+            }
+            for (auto& seg : instructions.segs) {
+                if (seg.is_image) continue;
+                seg.text = replace_all(std::move(seg.text), "Reasoning effort", "Reasoning strength");
+                seg.text = replace_all(std::move(seg.text), "Reasoning Effort", "Reasoning Strength");
+                seg.text = replace_all(std::move(seg.text), "reasoning effort", "reasoning strength");
+                seg.text = replace_all(std::move(seg.text), "REASONING EFFORT", "REASONING STRENGTH");
+                if (to_lower_ascii(seg.text).find("reasoning strength:") != std::string::npos) {
+                    has_explicit_strength = true;
+                }
+            }
             has_instructions = !instructions.empty();
             rest_start = 1;
         }
     }
 
-    std::vector<std::string> sys_parts;
-    sys_parts.push_back("You are an open source large language model trained by Meta Superintelligence Labs");
-    sys_parts.push_back("Knowledge cutoff: " + opts.cutoff_date + ".");
+    std::vector<SegmentBuilder> sys_parts;
+    auto push_sys_text = [&](std::string s) {
+        SegmentBuilder sb;
+        sb.append_text(s);
+        sys_parts.push_back(std::move(sb));
+    };
+    push_sys_text("You are an open source large language model trained by Meta Superintelligence Labs");
+    push_sys_text("Knowledge cutoff: " + opts.cutoff_date + ".");
     if (!opts.current_date.empty()) {
-        sys_parts.push_back("Current date: " + opts.current_date + ".");
+        push_sys_text("Current date: " + opts.current_date + ".");
     }
-    if (has_instructions) sys_parts.push_back(instructions);
-    if (tool_arr) sys_parts.push_back(render_tool_defs(*tool_arr, opts.deferred_render_mode));
+    if (has_instructions) sys_parts.push_back(std::move(instructions));
+    if (tool_arr) push_sys_text(render_tool_defs(*tool_arr, opts.deferred_render_mode));
 
     if (response_format && response_format->is_object() && response_format->contains("type") &&
         response_format->at("type").is_string()) {
@@ -376,24 +420,25 @@ std::string render_internal(
             response_format->at("json_schema").is_object() &&
             response_format->at("json_schema").contains("schema") &&
             response_format->at("json_schema").at("schema").is_object()) {
-            sys_parts.push_back("In your final response to the user's latest message the output must adhere to the following json schema: " +
-                                esc(tojson_spaced(response_format->at("json_schema").at("schema"))));
+            push_sys_text("In your final response to the user's latest message the output must adhere to the following json schema: " +
+                          esc(tojson_spaced(response_format->at("json_schema").at("schema"))));
         } else if (rft == "json_object") {
-            sys_parts.push_back("In your final response to the user's latest message the output must be a single valid JSON object (no markdown fences).");
+            push_sys_text("In your final response to the user's latest message the output must be a single valid JSON object (no markdown fences).");
         }
     }
 
-    if (to_lower_ascii(instructions).find("reasoning strength:") == std::string::npos) {
-        sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
+    if (!has_explicit_strength) {
+        push_sys_text("Reasoning strength: " + std::to_string(strength) + ".");
     }
-    sys_parts.push_back(render_valid_recipients(tool_arr));
+    push_sys_text(render_valid_recipients(tool_arr));
 
-    std::string out = "<|begin_of_text|><|start|>system<|message|>";
+    SegmentBuilder out;
+    out.append_text("<|begin_of_text|><|start|>system<|message|>");
     for (size_t i = 0; i < sys_parts.size(); ++i) {
-        if (i > 0) out += "\n\n";
-        out += sys_parts[i];
+        if (i > 0) out.append_text("\n\n");
+        out.append_segments(sys_parts[i].segs);
     }
-    out += "<|eot|>";
+    out.append_text("<|eot|>");
 
     for (size_t mi = rest_start; mi < messages.size(); ++mi) {
         const auto& msg = messages[mi];
@@ -405,17 +450,17 @@ std::string render_internal(
         const char* end_token = has_next_same ? "<|eom|>" : "<|eot|>";
 
         if (role == "system" || role == "developer") {
-            out += "<|start|>" + role + "<|message|>";
-            if (msg.contains("content")) out += render_content(msg.at("content"), img_counts, img_cursor, use_internal_slots);
-            out += "<|eot|>";
+            out.append_text("<|start|>" + role + "<|message|>");
+            if (msg.contains("content")) render_content_into(msg.at("content"), img_cursor, out);
+            out.append_text("<|eot|>");
         } else if (role == "user") {
-            out += "<|start|>user<|message|>";
+            out.append_text("<|start|>user<|message|>");
             if (msg.contains("render_timestamp") && msg.at("render_timestamp").is_bool() && msg.at("render_timestamp").as_bool() &&
                 msg.contains("timestamp") && msg.at("timestamp").is_string()) {
-                out += "[" + esc_header(msg.at("timestamp").as_string()) + "] ";
+                out.append_text("[" + esc_header(msg.at("timestamp").as_string()) + "] ");
             }
-            if (msg.contains("content")) out += render_content(msg.at("content"), img_counts, img_cursor, use_internal_slots);
-            out += "<|eot|>";
+            if (msg.contains("content")) render_content_into(msg.at("content"), img_cursor, out);
+            out.append_text("<|eot|>");
         } else if (role == "tool") {
             std::string tname;
             if (msg.contains("name") && msg.at("name").is_string()) {
@@ -435,9 +480,9 @@ std::string render_internal(
                 }
             }
             if (tname.empty()) throw std::runtime_error("tool message has no name and no matching tool_call_id");
-            out += "<|start|>tool " + esc_header(tname) + "<|message|><tool_output name=\"" + esc_attr(tname) + "\">\n";
-            if (msg.contains("content")) out += render_content(msg.at("content"), img_counts, img_cursor, use_internal_slots);
-            out += "\n</tool_output><|eot|>";
+            out.append_text("<|start|>tool " + esc_header(tname) + "<|message|><tool_output name=\"" + esc_attr(tname) + "\">\n");
+            if (msg.contains("content")) render_content_into(msg.at("content"), img_cursor, out);
+            out.append_text("\n</tool_output><|eot|>");
         } else if (role == "assistant") {
             std::string reasoning;
             if (msg.contains("reasoning_content") && msg.at("reasoning_content").is_string()) {
@@ -446,22 +491,25 @@ std::string render_internal(
                 reasoning = msg.at("reasoning").as_string();
             }
             if (!reasoning.empty()) {
-                out += "<|start|>assistant to=self<|message|>" + esc(reasoning) + "<|eom|>";
+                out.append_text("<|start|>assistant to=self<|message|>" + esc(reasoning) + "<|eom|>");
             }
-            std::string body = msg.contains("content")
-                ? render_content(msg.at("content"), img_counts, img_cursor, use_internal_slots)
-                : std::string{};
+            SegmentBuilder body;
+            if (msg.contains("content")) {
+                render_content_into(msg.at("content"), img_cursor, body);
+            }
             bool has_tc = msg.contains("tool_calls") && msg.at("tool_calls").is_array() && !msg.at("tool_calls").as_array().empty();
             if (has_tc) {
                 if (!body.empty()) {
-                    out += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+                    out.append_text("<|start|>assistant to=commentary<|message|>");
+                    out.append_segments(body.segs);
+                    out.append_text("<|eom|>");
                 }
                 const auto& tcs = msg.at("tool_calls").as_array();
                 for (size_t ti = 0; ti < tcs.size(); ++ti) {
                     const auto& tc = tcs[ti];
                     std::string fn_name = tc.at("function").at("name").as_string();
-                    out += "<|start|>assistant to=" + esc_header(fn_name) + "<|message|>" + render_atem(tc);
-                    out += (ti + 1 == tcs.size()) ? end_token : "<|eom|>";
+                    out.append_text("<|start|>assistant to=" + esc_header(fn_name) + "<|message|>" + render_atem(tc));
+                    out.append_text((ti + 1 == tcs.size()) ? end_token : "<|eom|>");
                 }
             } else if (!body.empty() || reasoning.empty()) {
                 std::string recip = (msg.contains("recipient") && msg.at("recipient").is_string() && !msg.at("recipient").as_string().empty())
@@ -471,15 +519,17 @@ std::string render_internal(
                 if (recip == "user") end_turn = true;
                 else if (recip == "self" || recip == "commentary") end_turn = false;
                 else if (msg.contains("end_turn") && msg.at("end_turn").is_bool()) end_turn = msg.at("end_turn").as_bool();
-                out += "<|start|>assistant to=" + esc_header(recip) + "<|message|>" + body + (end_turn ? "<|eot|>" : "<|eom|>");
+                out.append_text("<|start|>assistant to=" + esc_header(recip) + "<|message|>");
+                out.append_segments(body.segs);
+                out.append_text(end_turn ? "<|eot|>" : "<|eom|>");
             }
         }
     }
 
     if (opts.add_generation_prompt) {
-        out += "<|start|>assistant";
+        out.append_text("<|start|>assistant");
     }
-    return out;
+    return out.segs;
 }
 
 }
@@ -511,29 +561,22 @@ RenderedPrompt render_and_tokenize_chat(
     const ChatRenderOptions& opts,
     const std::vector<int>& image_token_counts
 ) {
-    std::string text = render_internal(messages, tools, response_format, opts, image_token_counts, true);
+    std::vector<PromptSegment> segs = render_segments(messages, tools, response_format, opts);
     RenderedPrompt res;
 
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t s = text.find(kImgSlotPrefix, pos);
-        if (s == std::string::npos) {
-            auto seg = tok.encode(std::string_view(text).substr(pos), false, true);
-            res.tokens.insert(res.tokens.end(), seg.begin(), seg.end());
-            break;
+    for (const auto& seg : segs) {
+        if (!seg.is_image) {
+            if (!seg.text.empty()) {
+                auto encoded = tok.encode(seg.text, false, true);
+                res.tokens.insert(res.tokens.end(), encoded.begin(), encoded.end());
+            }
+            continue;
         }
-        if (s > pos) {
-            auto seg = tok.encode(std::string_view(text).substr(pos, s - pos), false, true);
-            res.tokens.insert(res.tokens.end(), seg.begin(), seg.end());
-        }
-        size_t num_b = s + kImgSlotPrefix.size();
-        size_t e = text.find(kImgSlotSuffix, num_b);
-        if (e == std::string::npos) throw std::runtime_error("Internal image slot delimiter corrupted");
-        int img_idx = std::stoi(text.substr(num_b, e - num_b));
+        const int img_idx = seg.image_index;
         if (img_idx < 0 || static_cast<size_t>(img_idx) >= image_token_counts.size()) {
             throw std::runtime_error("image_token_counts mismatch for image index " + std::to_string(img_idx));
         }
-        int n_img = image_token_counts[img_idx];
+        const int n_img = image_token_counts[img_idx];
         res.tokens.push_back(kTokImgStart);
         ImageSpanRef ref;
         ref.token_offset = static_cast<int>(res.tokens.size());
@@ -542,7 +585,6 @@ RenderedPrompt render_and_tokenize_chat(
         res.image_refs.push_back(ref);
         res.tokens.insert(res.tokens.end(), static_cast<size_t>(n_img), kTokPatch);
         res.tokens.push_back(kTokImgEnd);
-        pos = e + kImgSlotSuffix.size();
     }
     return res;
 }

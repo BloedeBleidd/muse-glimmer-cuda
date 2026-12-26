@@ -259,6 +259,8 @@ constexpr int kMaxTopK = 64;
  * @param d_topk_ids Device output `[m_rows, topk_k]` receiving token IDs.
  * @param d_topk_vals Device output `[m_rows, topk_k]` receiving softcapped logits.
  * @param stream CUDA stream for launch.
+ * @param scratch_buf Optional device workspace enabling split-vocabulary multi-CTA reduction when `!write_back_logits`.
+ * @param scratch_bytes Byte size of `scratch_buf`.
  */
 void logits_softcap_topk(
     float* logits_f32,
@@ -271,7 +273,9 @@ void logits_softcap_topk(
     bool write_back_logits,
     int32_t* d_topk_ids,
     float* d_topk_vals,
-    cudaStream_t stream
+    cudaStream_t stream,
+    void* scratch_buf = nullptr,
+    size_t scratch_bytes = 0
 );
 
 }

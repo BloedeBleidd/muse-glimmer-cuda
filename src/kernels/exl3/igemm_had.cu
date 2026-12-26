@@ -468,6 +468,245 @@ igemm_had_kernel(
 
 }
 
+namespace ig64 {
+
+constexpr int BM = 64, BN = 128, BK = 64;
+constexpr int WARPS_M = 1, WARPS_N = 4, THREADS = WARPS_M * WARPS_N * 32;
+constexpr int WM = BM / WARPS_M, WN = BN / WARPS_N;
+constexpr int MT = WM / 16, NT = WN / 8;
+constexpr int STAGES = 3;
+constexpr int GROUP_M = 8;
+constexpr int A_STAGE = BM * BK;
+constexpr int B_STAGE = BN * BK;
+constexpr int STAGE_STRIDE = A_STAGE + B_STAGE;
+constexpr int SMEM_BYTES = STAGES * STAGE_STRIDE;
+constexpr int EP_STRIDE = 132;
+
+static_assert(SMEM_BYTES == 36864, "expected 36 KB shared memory");
+static_assert(32 * EP_STRIDE * static_cast<int>(sizeof(int32_t)) <= SMEM_BYTES, "epilogue overflow");
+
+template <bool OUT_F32, bool HAS_SVH>
+__global__ void __launch_bounds__(THREADS, 2)
+igemm_had_kernel(
+    const int8_t* __restrict__ A,
+    const int8_t* __restrict__ B,
+    void* __restrict__ Y,
+    const float* __restrict__ row_scales,
+    const half* __restrict__ svh,
+    const float w_scale_r,
+    const int M,
+    const int N,
+    const int K,
+    const int64_t ldy
+) {
+    __shared__ __align__(16) int8_t smem[SMEM_BYTES];
+    const uint32_t smem_base = ig::smem_u32(smem);
+
+    const int grid_n = gridDim.x;
+    const int grid_m = gridDim.y;
+    const int bid = blockIdx.y * grid_n + blockIdx.x;
+    const int group_size = GROUP_M * grid_n;
+    const int group = bid / group_size;
+    const int first_m = group * GROUP_M;
+    const int gm_eff = min(GROUP_M, grid_m - first_m);
+    const int in_group = bid - group * group_size;
+    const int bm = (first_m + in_group % gm_eff) * BM;
+    const int bn = (in_group / gm_eff) * BN;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wn = warp;
+
+    const int r0 = tid >> 2, ch0 = tid & 3;
+    const int sw0 = ch0 ^ ((r0 >> 1) & 3);
+    const bool pred0 = (bm + r0) < M;
+    const bool pred1 = (bm + r0 + 32) < M;
+
+    const int8_t* gA0 = A + static_cast<size_t>(pred0 ? (bm + r0) : 0) * K + ch0 * 16;
+    const int8_t* gA1 = A + static_cast<size_t>(pred1 ? (bm + r0 + 32) : 0) * K + ch0 * 16;
+    const int8_t* gB0 = B + static_cast<size_t>(bn + r0) * K + ch0 * 16;
+    const int8_t* gB1 = B + static_cast<size_t>(bn + r0 + 32) * K + ch0 * 16;
+    const int8_t* gB2 = B + static_cast<size_t>(bn + r0 + 64) * K + ch0 * 16;
+    const int8_t* gB3 = B + static_cast<size_t>(bn + r0 + 96) * K + ch0 * 16;
+
+    const uint32_t sA_wr0 = smem_base + r0 * BK + sw0 * 16;
+    const uint32_t sA_wr1 = smem_base + (r0 + 32) * BK + sw0 * 16;
+    const uint32_t sB_wr0 = smem_base + A_STAGE + r0 * BK + sw0 * 16;
+    const uint32_t sB_wr1 = smem_base + A_STAGE + (r0 + 32) * BK + sw0 * 16;
+    const uint32_t sB_wr2 = smem_base + A_STAGE + (r0 + 64) * BK + sw0 * 16;
+    const uint32_t sB_wr3 = smem_base + A_STAGE + (r0 + 96) * BK + sw0 * 16;
+
+    const int lrow = lane & 15;
+    const int lchunk = lane >> 4;
+    uint32_t sA_rd[MT][2];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i) {
+        int ra = i * 16 + lrow;
+        int sw = (ra >> 1) & 3;
+        sA_rd[i][0] = smem_base + ra * BK + (lchunk ^ sw) * 16;
+        sA_rd[i][1] = smem_base + ra * BK + ((2 + lchunk) ^ sw) * 16;
+    }
+    uint32_t sB_rd[2][2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int rb = wn * WN + j * 16 + lrow;
+        int sw = (rb >> 1) & 3;
+        sB_rd[j][0] = smem_base + A_STAGE + rb * BK + (lchunk ^ sw) * 16;
+        sB_rd[j][1] = smem_base + A_STAGE + rb * BK + ((2 + lchunk) ^ sw) * 16;
+    }
+
+    int32_t acc[MT][NT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0;
+
+    const int KT = K / BK;
+    auto issue_stage = [&](uint32_t st_off) {
+        ig::cp_async16_u32(sA_wr0 + st_off, gA0, pred0);
+        ig::cp_async16_u32(sA_wr1 + st_off, gA1, pred1);
+        ig::cp_async16_u32_unpred(sB_wr0 + st_off, gB0);
+        ig::cp_async16_u32_unpred(sB_wr1 + st_off, gB1);
+        ig::cp_async16_u32_unpred(sB_wr2 + st_off, gB2);
+        ig::cp_async16_u32_unpred(sB_wr3 + st_off, gB3);
+        gA0 += BK; gA1 += BK; gB0 += BK; gB1 += BK; gB2 += BK; gB3 += BK;
+    };
+
+    if (0 < KT) issue_stage(0);
+    ig::cp_async_commit();
+    if (1 < KT) issue_stage(STAGE_STRIDE);
+    ig::cp_async_commit();
+
+    uint32_t af[2][4];
+    uint32_t bf[2][NT][2];
+    auto load_b = [&](int buf, uint32_t st_off, int kk) {
+        uint32_t ra[4], rb[4];
+        ig::ldmatrix_x4_u32(ra, sB_rd[0][kk] + st_off);
+        ig::ldmatrix_x4_u32(rb, sB_rd[1][kk] + st_off);
+        bf[buf][0][0] = ra[0]; bf[buf][0][1] = ra[2];
+        bf[buf][1][0] = ra[1]; bf[buf][1][1] = ra[3];
+        bf[buf][2][0] = rb[0]; bf[buf][2][1] = rb[2];
+        bf[buf][3][0] = rb[1]; bf[buf][3][1] = rb[3];
+    };
+
+    uint32_t rd_off = 0;
+    uint32_t wr_off = 2 * STAGE_STRIDE;
+
+    ig::cp_async_wait<1>();
+    __syncthreads();
+
+    for (int kt = 0; kt < KT; ++kt) {
+        load_b(0, rd_off, 0);
+        ig::ldmatrix_x4_u32(af[0], sA_rd[0][0] + rd_off);
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            if (i + 1 < MT) ig::ldmatrix_x4_u32(af[(i + 1) & 1], sA_rd[i + 1][0] + rd_off);
+            else load_b(1, rd_off, 1);
+            const int cur = i & 1;
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) ig::mma_s8(acc[i][j], af[cur], bf[0][j]);
+        }
+
+        if (kt + 2 < KT) issue_stage(wr_off);
+        ig::cp_async_commit();
+
+        ig::ldmatrix_x4_u32(af[0], sA_rd[0][1] + rd_off);
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            if (i + 1 < MT) ig::ldmatrix_x4_u32(af[(i + 1) & 1], sA_rd[i + 1][1] + rd_off);
+            const int cur = i & 1;
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) ig::mma_s8(acc[i][j], af[cur], bf[1][j]);
+        }
+
+        rd_off = (rd_off == 2 * STAGE_STRIDE) ? 0 : (rd_off + STAGE_STRIDE);
+        wr_off = (wr_off == 2 * STAGE_STRIDE) ? 0 : (wr_off + STAGE_STRIDE);
+
+        if (kt + 1 < KT) {
+            ig::cp_async_wait<1>();
+            __syncthreads();
+        }
+    }
+
+    ig::cp_async_wait<0>();
+    __syncthreads();
+
+    half4 svh_reg;
+    if constexpr (HAS_SVH) {
+        svh_reg = reinterpret_cast<const half4*>(svh + bn)[lane];
+    }
+
+    int32_t* s_ep = reinterpret_cast<int32_t*>(smem);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        if (p > 0) __syncthreads();
+        const int i_base = p * 2;
+
+        #pragma unroll
+        for (int ii = 0; ii < 2; ++ii) {
+            const int i = i_base + ii;
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                int col = wn * WN + j * 8 + t * 2;
+                int ep_r0 = ii * 16 + g;
+                int ep_r1 = ep_r0 + 8;
+                *reinterpret_cast<int2*>(s_ep + ep_r0 * EP_STRIDE + col) = make_int2(acc[i][j][0], acc[i][j][1]);
+                *reinterpret_cast<int2*>(s_ep + ep_r1 * EP_STRIDE + col) = make_int2(acc[i][j][2], acc[i][j][3]);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            int r = warp + rr * 4;
+            int grow = bm + i_base * 16 + r;
+            if (grow >= M) continue;
+
+            int4 vi = reinterpret_cast<const int4*>(s_ep + r * EP_STRIDE)[lane];
+            float v0 = static_cast<float>(vi.x);
+            float v1 = static_cast<float>(vi.y);
+            float v2 = static_cast<float>(vi.z);
+            float v3 = static_cast<float>(vi.w);
+            float s0 = v0 + v1, d0 = v0 - v1;
+            float s1 = v2 + v3, d1 = v2 - v3;
+            float h0 = s0 + s1, h1 = d0 + d1;
+            float h2 = s0 - s1, h3 = d0 - d1;
+            shuffle_had_f4x32(h0, h1, h2, h3, lane);
+
+            float sc = row_scales[grow] * w_scale_r;
+            h0 *= sc; h1 *= sc; h2 *= sc; h3 *= sc;
+
+            if constexpr (OUT_F32) {
+                if constexpr (HAS_SVH) {
+                    h0 *= __half2float(__low2half(svh_reg.x));
+                    h1 *= __half2float(__high2half(svh_reg.x));
+                    h2 *= __half2float(__low2half(svh_reg.y));
+                    h3 *= __half2float(__high2half(svh_reg.y));
+                }
+                float* dst = reinterpret_cast<float*>(Y) + static_cast<size_t>(grow) * ldy + bn;
+                reinterpret_cast<float4*>(dst)[lane] = make_float4(h0, h1, h2, h3);
+            } else {
+                half4 out_h;
+                out_h.x = __floats2half2_rn(h0, h1);
+                out_h.y = __floats2half2_rn(h2, h3);
+                if constexpr (HAS_SVH) {
+                    out_h.x = __hmul2(out_h.x, svh_reg.x);
+                    out_h.y = __hmul2(out_h.y, svh_reg.y);
+                }
+                half* dst = reinterpret_cast<half*>(Y) + static_cast<size_t>(grow) * ldy + bn;
+                reinterpret_cast<half4*>(dst)[lane] = out_h;
+            }
+        }
+    }
+}
+
+}
+
 std::once_flag g_igemm_init_flag;
 
 void igemm_had_quant_int8(
@@ -546,14 +785,27 @@ void igemm_had_matmul_slice(
         throw std::runtime_error("igemm_had_matmul_slice: requires K % 64 == 0 and N_slice % 128 == 0");
     }
     const float w_scale_r = kReconInt8ScaleMul1 * kInvSqrt128;
-    dim3 block(ig::THREADS);
-    dim3 grid(N_slice / ig::BN, CEIL_DIVIDE(M, ig::BM));
-    if (out_f32) {
-        ig::igemm_had_kernel<true, true><<<grid, block, 0, stream>>>(
-            xq, wq, Y_col_ptr, row_scales, svh_slice, w_scale_r, M, N_slice, K, ldy);
+    const int ctas_128 = (N_slice / ig::BN) * CEIL_DIVIDE(M, ig::BM);
+    if (ctas_128 <= 35) {
+        dim3 block(ig64::THREADS);
+        dim3 grid(N_slice / ig64::BN, CEIL_DIVIDE(M, ig64::BM));
+        if (out_f32) {
+            ig64::igemm_had_kernel<true, true><<<grid, block, 0, stream>>>(
+                xq, wq, Y_col_ptr, row_scales, svh_slice, w_scale_r, M, N_slice, K, ldy);
+        } else {
+            ig64::igemm_had_kernel<false, true><<<grid, block, 0, stream>>>(
+                xq, wq, Y_col_ptr, row_scales, svh_slice, w_scale_r, M, N_slice, K, ldy);
+        }
     } else {
-        ig::igemm_had_kernel<false, true><<<grid, block, 0, stream>>>(
-            xq, wq, Y_col_ptr, row_scales, svh_slice, w_scale_r, M, N_slice, K, ldy);
+        dim3 block(ig::THREADS);
+        dim3 grid(N_slice / ig::BN, CEIL_DIVIDE(M, ig::BM));
+        if (out_f32) {
+            ig::igemm_had_kernel<true, true><<<grid, block, 0, stream>>>(
+                xq, wq, Y_col_ptr, row_scales, svh_slice, w_scale_r, M, N_slice, K, ldy);
+        } else {
+            ig::igemm_had_kernel<false, true><<<grid, block, 0, stream>>>(
+                xq, wq, Y_col_ptr, row_scales, svh_slice, w_scale_r, M, N_slice, K, ldy);
+        }
     }
     cuda_check(cudaPeekAtLastError());
 }
@@ -563,9 +815,11 @@ void igemm_had_matmul_slice(
 void igemm_had_init(int device) {
     std::call_once(g_igemm_init_flag, [device]() {
         cuda_check(cudaSetDevice(device));
-        const void* fns[2] = {
+        const void* fns[4] = {
             reinterpret_cast<const void*>(ig::igemm_had_kernel<false, true>),
             reinterpret_cast<const void*>(ig::igemm_had_kernel<true, true>),
+            reinterpret_cast<const void*>(ig64::igemm_had_kernel<false, true>),
+            reinterpret_cast<const void*>(ig64::igemm_had_kernel<true, true>),
         };
         for (const void* fn : fns) {
             cuda_check(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
@@ -600,11 +854,6 @@ void exl3_linear_prefill_int8_launch(
     const size_t wq_avail = work_bytes - xq_bytes - rs_bytes;
     const size_t wq_cap = std::min(wq_avail, max_wq_bytes);
 
-    uint8_t* p = static_cast<uint8_t*>(work_buf);
-    int8_t* xq = reinterpret_cast<int8_t*>(p);
-    float* row_scales = reinterpret_cast<float*>(p + xq_bytes);
-    int8_t* wq = reinterpret_cast<int8_t*>(p + xq_bytes + rs_bytes);
-
     const int max_n = static_cast<int>((wq_cap / static_cast<size_t>(K)) & ~static_cast<size_t>(127));
     if (max_n < 128) {
         throw std::runtime_error("exl3_linear_prefill_int8_launch: wq_cap too small for K=" + std::to_string(K));
@@ -616,6 +865,12 @@ void exl3_linear_prefill_int8_launch(
         const int bal = ((full_n + n_slices - 1) / n_slices + 127) & ~127;
         slice_n = std::min(bal, max_n);
     }
+
+    const size_t wq_bytes = align256(static_cast<size_t>(slice_n) * K);
+    uint8_t* p = static_cast<uint8_t*>(work_buf);
+    int8_t* wq = reinterpret_cast<int8_t*>(p);
+    int8_t* xq = reinterpret_cast<int8_t*>(p + wq_bytes);
+    float* row_scales = reinterpret_cast<float*>(p + wq_bytes + xq_bytes);
 
     igemm_had_quant_int8(A, xq, row_scales, suh, M, K, stream);
 
@@ -657,11 +912,6 @@ void exl3_linear_prefill_swiglu_int8_launch(
     const size_t wq_avail = work_bytes - xq_bytes - rs_bytes;
     const size_t wq_cap = std::min(wq_avail, max_wq_bytes);
 
-    uint8_t* p = static_cast<uint8_t*>(work_buf);
-    int8_t* xq = reinterpret_cast<int8_t*>(p);
-    float* row_scales = reinterpret_cast<float*>(p + xq_bytes);
-    int8_t* wq = reinterpret_cast<int8_t*>(p + xq_bytes + rs_bytes);
-
     const int max_n = static_cast<int>((wq_cap / static_cast<size_t>(K)) & ~static_cast<size_t>(127));
     if (max_n < 128) {
         throw std::runtime_error("exl3_linear_prefill_swiglu_int8_launch: wq_cap too small");
@@ -673,6 +923,12 @@ void exl3_linear_prefill_swiglu_int8_launch(
         const int bal = ((full_n + n_slices - 1) / n_slices + 127) & ~127;
         slice_n = std::min(bal, max_n);
     }
+
+    const size_t wq_bytes = align256(static_cast<size_t>(slice_n) * K);
+    uint8_t* p = static_cast<uint8_t*>(work_buf);
+    int8_t* wq = reinterpret_cast<int8_t*>(p);
+    int8_t* xq = reinterpret_cast<int8_t*>(p + wq_bytes);
+    float* row_scales = reinterpret_cast<float*>(p + wq_bytes + xq_bytes);
 
     if ((K % 128) != 0 || K > 24576) {
         throw std::runtime_error("exl3_linear_prefill_swiglu_int8_launch: invalid K");

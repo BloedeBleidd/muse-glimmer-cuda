@@ -171,8 +171,19 @@ ModelWeights load_model_weights(const std::string& model_dir, const MuseGlimmerC
             loc.dtype = val.at("dtype").as_string();
             for (const auto& d : val.at("shape").as_array()) loc.shape.push_back(d.as_i64());
             const auto& offs = val.at("data_offsets").as_array();
-            size_t b0 = static_cast<size_t>(offs[0].as_i64());
-            size_t b1 = static_cast<size_t>(offs[1].as_i64());
+            if (offs.size() != 2) {
+                throw std::runtime_error("Invalid data_offsets for tensor " + key + " in " + sname);
+            }
+            const int64_t raw_b0 = offs[0].as_i64();
+            const int64_t raw_b1 = offs[1].as_i64();
+            if (raw_b0 < 0 || raw_b1 < raw_b0) {
+                throw std::runtime_error("Invalid data_offsets range for tensor " + key + " in " + sname);
+            }
+            const size_t b0 = static_cast<size_t>(raw_b0);
+            const size_t b1 = static_cast<size_t>(raw_b1);
+            if (b1 > ms.file_size - ms.data_base) {
+                throw std::runtime_error("Tensor data_offsets exceed shard size for " + key + " in " + sname);
+            }
             loc.offset = b0;
             loc.nbytes = b1 - b0;
             tensors.emplace(key, std::move(loc));

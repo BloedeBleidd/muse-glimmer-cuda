@@ -10,6 +10,17 @@
 
 namespace mge {
 
+struct ImageProbe {
+    int n_tokens = 0;
+    std::string sha256_hex;
+    uint64_t digest_lo = 0;
+    uint64_t digest_hi = 0;
+    int orig_w = 0;
+    int orig_h = 0;
+    int preproc_w = 0;
+    int preproc_h = 0;
+};
+
 struct EncodedImage {
     int n_tokens = 0;
     int hidden_size = 6656;
@@ -45,12 +56,25 @@ public:
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
     /**
+     * @brief Probes raw image bytes to obtain its patch token count and content digest without running ViT encoding.
+     * @param data Pointer to encoded image bytes (e.g., PNG or JPEG).
+     * @param len Byte length of `data`.
+     * @return Cached or freshly computed `ImageProbe` metadata.
+     */
+    ImageProbe probe_image_bytes(const uint8_t* data, size_t len);
+
+    /**
      * @brief Decodes and encodes raw image file bytes into BF16 embeddings and a SHA-256 digest.
      * @param data Pointer to encoded image bytes (e.g., PNG or JPEG).
      * @param len Byte length of `data`.
-     * @return Raw `[n_tokens, hidden_size]` BF16 embeddings intended for injection before `embed_norm`.
+     * @param cache_hit Optional output flag set to `true` when returned from the encoded LRU cache.
+     * @return Shared immutable `[n_tokens, hidden_size]` BF16 embeddings intended for injection before `embed_norm`.
      */
-    EncodedImage encode_image_bytes(const uint8_t* data, size_t len);
+    std::shared_ptr<const EncodedImage> encode_image_bytes(
+        const uint8_t* data,
+        size_t len,
+        bool* cache_hit = nullptr
+    );
 
     /**
      * @brief Decodes a base64 `data:image/...;base64,...` URI or raw base64 string into image bytes.

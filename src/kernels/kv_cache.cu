@@ -192,49 +192,52 @@ __global__ __launch_bounds__(256) void qk_norm_rope_kv_write_hybrid_kernel(
     *reinterpret_cast<half2*>(v_dst + p0 + half_d) = *reinterpret_cast<const half2*>(v_src + p0 + half_d);
 }
 
-__global__ void commit_kv_kernel(
+__global__ __launch_bounds__(256) void commit_kv_kernel(
     KvCacheView kv,
     const int32_t* __restrict__ d_swa_idx,
     const int32_t* __restrict__ d_global_idx,
     const DeviceStepParams* __restrict__ d_params
 ) {
-    const int ci = blockIdx.x;
-    if (ci >= d_params->commit_count) return;
-    const int li = blockIdx.y;
-    const int src_row = d_params->commit_src_row[ci];
-    const int dst_pos = d_params->commit_dst_pos[ci];
-    if (src_row < 0 || src_row >= kMaxSpecRows || dst_pos < 0 || dst_pos >= kv.max_seq) return;
-
-    const int tid = threadIdx.x;
+    const int n_commit = d_params->commit_count;
+    if (n_commit <= 0) return;
+    const int li = blockIdx.x;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     const int swa_idx = d_swa_idx[li];
-    if (swa_idx >= 0) {
-        const int slot = dst_pos % kSwaRingCap;
-        #pragma unroll
-        for (int h = 0; h < kNumKvHeads; ++h) {
+
+    for (int ci = wid; ci < n_commit; ci += 8) {
+        const int src_row = d_params->commit_src_row[ci];
+        const int dst_pos = d_params->commit_dst_pos[ci];
+        if (src_row < 0 || src_row >= kMaxSpecRows || dst_pos < 0 || dst_pos >= kv.max_seq) continue;
+
+        if (swa_idx >= 0) {
+            const int slot = dst_pos % kSwaRingCap;
+            const int h = lane >> 4;
+            const int u4 = lane & 15;
             const size_t s_off = inf_swa_off(swa_idx, h, src_row);
             const size_t d_off = swa_slot_offset(swa_idx, h, slot);
-            kv.swa_k[d_off + tid] = kv.inflight_swa_k[s_off + tid];
-            kv.swa_v[d_off + tid] = kv.inflight_swa_v[s_off + tid];
-        }
-    } else {
-        const int g_idx = d_global_idx[li];
-        const int phys_page = kv.page_table[dst_pos >> kPageShift];
-        const int in_page = dst_pos & kPageMask;
-        if (tid < kNumKvHeads * kWordsPerHead) {
-            const int h = tid / kWordsPerHead;
-            const int w = tid % kWordsPerHead;
+            reinterpret_cast<uint4*>(kv.swa_k + d_off)[u4] =
+                reinterpret_cast<const uint4*>(kv.inflight_swa_k + s_off)[u4];
+            reinterpret_cast<uint4*>(kv.swa_v + d_off)[u4] =
+                reinterpret_cast<const uint4*>(kv.inflight_swa_v + s_off)[u4];
+        } else {
+            const int g_idx = d_global_idx[li];
+            const int phys_page = kv.page_table[dst_pos >> kPageShift];
+            const int in_page = dst_pos & kPageMask;
+            const int h = lane >> 4;
+            const int w = lane & 15;
             const size_t sc = inf_g_codes_off(g_idx, h, src_row) + w;
             const size_t dc = g_codes_off(g_idx, kv.max_pages, phys_page, h, in_page) + w;
             kv.global_k_codes[dc] = kv.inflight_global_k_codes[sc];
             kv.global_v_codes[dc] = kv.inflight_global_v_codes[sc];
-        }
-        if (tid < kNumKvHeads * kGroupsPerHead) {
-            const int h = tid / kGroupsPerHead;
-            const int g = tid % kGroupsPerHead;
-            const size_t sp = inf_g_params_off(g_idx, h, src_row) + g;
-            const size_t dp = g_params_off(g_idx, kv.max_pages, phys_page, h, in_page) + g;
-            kv.global_k_params[dp] = kv.inflight_global_k_params[sp];
-            kv.global_v_params[dp] = kv.inflight_global_v_params[sp];
+            if (lane < kNumKvHeads * kGroupsPerHead) {
+                const int ph = lane >> 2;
+                const int pg = lane & 3;
+                const size_t sp = inf_g_params_off(g_idx, ph, src_row) + pg;
+                const size_t dp = g_params_off(g_idx, kv.max_pages, phys_page, ph, in_page) + pg;
+                kv.global_k_params[dp] = kv.inflight_global_k_params[sp];
+                kv.global_v_params[dp] = kv.inflight_global_v_params[sp];
+            }
         }
     }
 }
@@ -306,8 +309,9 @@ void commit_kv(
     cudaStream_t stream
 ) {
     if (commit_launch_cap <= 0) return;
-    dim3 grid(commit_launch_cap, kNumLayers);
-    commit_kv_kernel<<<grid, 128, 0, stream>>>(kv, d_swa_idx, d_global_idx, d_params);
+    static_assert(kNumKvHeads == 2 && kHeadDim == 128 && kWordsPerHead == 16 && kGroupsPerHead == 4,
+                  "commit_kv_kernel vectorized layout assumptions");
+    commit_kv_kernel<<<kNumLayers, 256, 0, stream>>>(kv, d_swa_idx, d_global_idx, d_params);
     CUDA_CHECK(cudaPeekAtLastError());
 }
 

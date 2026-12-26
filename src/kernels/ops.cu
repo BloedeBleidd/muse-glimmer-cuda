@@ -756,24 +756,39 @@ __global__ void logits_softcap_topk_small_kernel(
     const float pre = output_multiplier / softcap;
 
     float tv[K_MAX];
+    float tr[K_MAX];
     int32_t ti[K_MAX];
     #pragma unroll
     for (int k = 0; k < K_MAX; ++k) {
         tv[k] = -FLT_MAX;
+        tr[k] = -FLT_MAX;
         ti[k] = 0x7fffffff;
     }
 
-    auto push_cand = [&](float v, int32_t i) {
+    auto push_cand = [&](float v, float raw, int32_t i) {
         if (v > tv[K_MAX - 1] || (v == tv[K_MAX - 1] && i < ti[K_MAX - 1])) {
-            int pos = K_MAX - 1;
-            while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && i < ti[pos - 1]))) {
-                tv[pos] = tv[pos - 1];
-                ti[pos] = ti[pos - 1];
-                --pos;
+            tv[K_MAX - 1] = v;
+            tr[K_MAX - 1] = raw;
+            ti[K_MAX - 1] = i;
+            #pragma unroll
+            for (int p = K_MAX - 1; p > 0; --p) {
+                if (tv[p] > tv[p - 1] || (tv[p] == tv[p - 1] && ti[p] < ti[p - 1])) {
+                    const float tmp_v = tv[p - 1]; tv[p - 1] = tv[p]; tv[p] = tmp_v;
+                    const float tmp_r = tr[p - 1]; tr[p - 1] = tr[p]; tr[p] = tmp_r;
+                    const int32_t tmp_i = ti[p - 1]; ti[p - 1] = ti[p]; ti[p] = tmp_i;
+                }
             }
-            tv[pos] = v;
-            ti[pos] = i;
         }
+    };
+
+    const float sat_raw = (pre > 0.0f) ? (3.5f / pre) : FLT_MAX;
+    const float eps_raw = (pre > 0.0f) ? (0.01f / pre) : 0.0f;
+
+    auto push_raw = [&](float raw, int32_t i) {
+        if (pre > 0.0f && tr[K_MAX - 1] < sat_raw && raw < tr[K_MAX - 1] - eps_raw) {
+            return;
+        }
+        push_cand(softcap * tanhf(raw * pre), raw, i);
     };
 
     if constexpr (!WRITE_BACK) {
@@ -783,31 +798,31 @@ __global__ void logits_softcap_topk_small_kernel(
             for (int i4 = threadIdx.x; i4 < vec_n; i4 += THREADS) {
                 const float4 raw = __ldcs(row4 + i4);
                 const int base = i4 << 2;
-                push_cand(softcap * tanhf(raw.x * pre), base + 0);
-                push_cand(softcap * tanhf(raw.y * pre), base + 1);
-                push_cand(softcap * tanhf(raw.z * pre), base + 2);
-                push_cand(softcap * tanhf(raw.w * pre), base + 3);
+                push_raw(raw.x, base + 0);
+                push_raw(raw.y, base + 1);
+                push_raw(raw.z, base + 2);
+                push_raw(raw.w, base + 3);
             }
         } else {
             for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
-                push_cand(softcap * tanhf(row_logits[i] * pre), i);
+                push_raw(row_logits[i], i);
             }
         }
     } else {
         for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
-            const float v = softcap * tanhf(row_logits[i] * pre);
+            const float raw = row_logits[i];
+            const float v = softcap * tanhf(raw * pre);
             row_logits[i] = v;
-            push_cand(v, i);
+            push_cand(v, raw, i);
         }
     }
 
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
-    int ptr = 0;
 
     for (int rk = 0; rk < topk_k; ++rk) {
-        float bv = (ptr < topk_k) ? tv[ptr] : -FLT_MAX;
-        int32_t bi = (ptr < topk_k) ? ti[ptr] : 0x7fffffff;
+        float bv = tv[0];
+        int32_t bi = ti[0];
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
@@ -844,14 +859,20 @@ __global__ void logits_softcap_topk_small_kernel(
         }
         __syncthreads();
 
-        if (ptr < topk_k && ti[ptr] == s_pick_i && tv[ptr] == s_pick_v) {
-            ++ptr;
+        if (ti[0] == s_pick_i && tv[0] == s_pick_v) {
+            #pragma unroll
+            for (int k = 0; k < K_MAX - 1; ++k) {
+                tv[k] = tv[k + 1];
+                ti[k] = ti[k + 1];
+            }
+            tv[K_MAX - 1] = -FLT_MAX;
+            ti[K_MAX - 1] = 0x7fffffff;
         }
     }
 }
 
-template <int THREADS>
-__global__ void logits_softcap_topk_hist_kernel(
+template <int THREADS, int L_LOCAL, bool WRITE_BACK>
+__global__ void logits_softcap_topk_large_kernel(
     float* __restrict__ logits,
     int row_stride,
     int vocab_size,
@@ -862,93 +883,187 @@ __global__ void logits_softcap_topk_hist_kernel(
     float* __restrict__ out_vals
 ) {
     constexpr int WARPS = THREADS / 32;
-    constexpr int NBINS = 256;
-    constexpr int CUT_CAP = 2048;
-
-    __shared__ uint32_t s_hist[NBINS];
-    __shared__ int s_bcut;
-    __shared__ int s_overflow;
-    __shared__ int s_above_cnt;
-    __shared__ int s_cut_cnt;
-    __shared__ float s_cand_v[kMaxTopK + CUT_CAP];
-    __shared__ int32_t s_cand_i[kMaxTopK + CUT_CAP];
+    constexpr int CAND_CAP = 2048;
     __shared__ float s_val[WARPS];
     __shared__ int32_t s_idx[WARPS];
     __shared__ float s_pick_v;
     __shared__ int32_t s_pick_i;
+    __shared__ float s_cand_v[CAND_CAP];
+    __shared__ int32_t s_cand_i[CAND_CAP];
+    __shared__ int s_cand_cnt;
 
     const int row = blockIdx.x;
     float* row_logits = logits + static_cast<size_t>(row) * row_stride;
     const float pre = output_multiplier / softcap;
-    const float bin_scale = 255.0f / (2.0f * softcap);
+    const float sat_raw = (pre > 0.0f) ? (3.5f / pre) : FLT_MAX;
+    const float eps_raw = (pre > 0.0f) ? (0.01f / pre) : 0.0f;
 
-    if (threadIdx.x < NBINS) s_hist[threadIdx.x] = 0u;
-    __syncthreads();
-
-    for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
-        const float v = softcap * tanhf(row_logits[i] * pre);
-        row_logits[i] = v;
-        int b = static_cast<int>((v + softcap) * bin_scale);
-        b = max(0, min(NBINS - 1, b));
-        atomicAdd(&s_hist[b], 1u);
+    float tv[L_LOCAL];
+    float tr[L_LOCAL];
+    int32_t ti[L_LOCAL];
+    #pragma unroll
+    for (int k = 0; k < L_LOCAL; ++k) {
+        tv[k] = -FLT_MAX;
+        tr[k] = -FLT_MAX;
+        ti[k] = 0x7fffffff;
     }
-    __syncthreads();
 
-    if (threadIdx.x == 0) {
-        uint32_t total = 0;
-        int bcut = 0;
-        for (int b = NBINS - 1; b >= 0; --b) {
-            total += s_hist[b];
-            if (static_cast<int>(total) >= topk_k) {
-                bcut = b;
-                break;
+    auto push_cand = [&](float v, float raw, int32_t i) {
+        if (v > tv[L_LOCAL - 1] || (v == tv[L_LOCAL - 1] && i < ti[L_LOCAL - 1])) {
+            tv[L_LOCAL - 1] = v;
+            tr[L_LOCAL - 1] = raw;
+            ti[L_LOCAL - 1] = i;
+            #pragma unroll
+            for (int p = L_LOCAL - 1; p > 0; --p) {
+                if (tv[p] > tv[p - 1] || (tv[p] == tv[p - 1] && ti[p] < ti[p - 1])) {
+                    const float tmp_v = tv[p - 1]; tv[p - 1] = tv[p]; tv[p] = tmp_v;
+                    const float tmp_r = tr[p - 1]; tr[p - 1] = tr[p]; tr[p] = tmp_r;
+                    const int32_t tmp_i = ti[p - 1]; ti[p - 1] = ti[p]; ti[p] = tmp_i;
+                }
             }
         }
-        const uint32_t above = total - s_hist[bcut];
-        s_bcut = bcut;
-        s_overflow = (static_cast<int>(above) > kMaxTopK || static_cast<int>(s_hist[bcut]) > CUT_CAP) ? 1 : 0;
-        s_above_cnt = 0;
-        s_cut_cnt = 0;
-    }
-    __syncthreads();
+    };
 
+    auto push_raw = [&](float raw, int32_t i) {
+        if (pre > 0.0f && tr[L_LOCAL - 1] < sat_raw && raw < tr[L_LOCAL - 1] - eps_raw) {
+            return;
+        }
+        push_cand(softcap * tanhf(raw * pre), raw, i);
+    };
+
+    if constexpr (!WRITE_BACK) {
+        if ((vocab_size & 3) == 0 && ((row_stride & 3) == 0)) {
+            const int vec_n = vocab_size >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_logits);
+            for (int i4 = threadIdx.x; i4 < vec_n; i4 += THREADS) {
+                const float4 raw = __ldcs(row4 + i4);
+                const int base = i4 << 2;
+                push_raw(raw.x, base + 0);
+                push_raw(raw.y, base + 1);
+                push_raw(raw.z, base + 2);
+                push_raw(raw.w, base + 3);
+            }
+        } else {
+            for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
+                push_raw(row_logits[i], i);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
+            const float raw = row_logits[i];
+            const float v = softcap * tanhf(raw * pre);
+            row_logits[i] = v;
+            push_cand(v, raw, i);
+        }
+    }
+
+    const float tail_v = tv[L_LOCAL - 1];
+    const int32_t tail_i = ti[L_LOCAL - 1];
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
 
-    if (!s_overflow) {
-        const int bcut = s_bcut;
-        for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
-            const float v = row_logits[i];
-            int b = static_cast<int>((v + softcap) * bin_scale);
-            b = max(0, min(NBINS - 1, b));
-            if (b > bcut) {
-                const int pos = atomicAdd(&s_above_cnt, 1);
-                if (pos < kMaxTopK) {
-                    s_cand_v[pos] = v;
-                    s_cand_i[pos] = i;
+    for (int rk = 0; rk < topk_k; ++rk) {
+        float bv = tv[0];
+        int32_t bi = ti[0];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[wid] = bv;
+            s_idx[wid] = bi;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            bv = (lane < WARPS) ? s_val[lane] : -FLT_MAX;
+            bi = (lane < WARPS) ? s_idx[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
                 }
-            } else if (b == bcut) {
-                const int pos = atomicAdd(&s_cut_cnt, 1);
-                if (pos < CUT_CAP) {
-                    s_cand_v[kMaxTopK + pos] = v;
-                    s_cand_i[kMaxTopK + pos] = i;
-                }
+            }
+            if (lane == 0) {
+                s_pick_v = bv;
+                s_pick_i = bi;
+                out_ids[static_cast<size_t>(row) * topk_k + rk] = bi;
+                out_vals[static_cast<size_t>(row) * topk_k + rk] = bv;
             }
         }
         __syncthreads();
-
-        const int total_cand = kMaxTopK + min(s_cut_cnt, CUT_CAP);
-        const int above_n = min(s_above_cnt, kMaxTopK);
-        for (int p = above_n + threadIdx.x; p < kMaxTopK; p += THREADS) {
-            s_cand_v[p] = -FLT_MAX;
-            s_cand_i[p] = 0x7fffffff;
+        if (ti[0] == s_pick_i && tv[0] == s_pick_v) {
+            #pragma unroll
+            for (int k = 0; k < L_LOCAL - 1; ++k) {
+                tv[k] = tv[k + 1];
+                ti[k] = ti[k + 1];
+            }
+            tv[L_LOCAL - 1] = -FLT_MAX;
+            ti[L_LOCAL - 1] = 0x7fffffff;
         }
-        __syncthreads();
+    }
 
+    const float tau_v = s_pick_v;
+    const int32_t tau_i = s_pick_i;
+    const int my_ov = (tail_v > tau_v || (tail_v == tau_v && tail_i < tau_i)) ? 1 : 0;
+    if (__syncthreads_or(my_ov) == 0) {
+        return;
+    }
+
+    if (threadIdx.x == 0) s_cand_cnt = 0;
+    __syncthreads();
+
+    auto maybe_collect = [&](float v, int32_t id) {
+        if (v > tau_v || (v == tau_v && id <= tau_i)) {
+            const int pos = atomicAdd(&s_cand_cnt, 1);
+            if (pos < CAND_CAP) {
+                s_cand_v[pos] = v;
+                s_cand_i[pos] = id;
+            }
+        }
+    };
+
+    if constexpr (!WRITE_BACK) {
+        const float tau_raw_cut = (pre > 0.0f && fabsf(tau_v) < softcap * 0.999f)
+            ? (atanhf(tau_v / softcap) / pre - eps_raw)
+            : -FLT_MAX;
+        if ((vocab_size & 3) == 0 && ((row_stride & 3) == 0)) {
+            const int vec_n = vocab_size >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_logits);
+            for (int i4 = threadIdx.x; i4 < vec_n; i4 += THREADS) {
+                const float4 raw = __ldcs(row4 + i4);
+                const int base = i4 << 2;
+                if (raw.x >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.x * pre), base + 0);
+                if (raw.y >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.y * pre), base + 1);
+                if (raw.z >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.z * pre), base + 2);
+                if (raw.w >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.w * pre), base + 3);
+            }
+        } else {
+            for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
+                const float raw = row_logits[i];
+                if (raw >= tau_raw_cut) maybe_collect(softcap * tanhf(raw * pre), i);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
+            maybe_collect(row_logits[i], i);
+        }
+    }
+    __syncthreads();
+
+    const int cand_n = s_cand_cnt;
+    if (cand_n <= CAND_CAP) {
         for (int rk = 0; rk < topk_k; ++rk) {
             float bv = -FLT_MAX;
             int32_t bi = 0x7fffffff;
-            for (int p = threadIdx.x; p < total_cand; p += THREADS) {
+            for (int p = threadIdx.x; p < cand_n; p += THREADS) {
                 const float v = s_cand_v[p];
                 const int32_t id = s_cand_i[p];
                 if (v > bv || (v == bv && id < bi)) {
@@ -990,7 +1105,7 @@ __global__ void logits_softcap_topk_hist_kernel(
                 }
             }
             __syncthreads();
-            for (int p = threadIdx.x; p < total_cand; p += THREADS) {
+            for (int p = threadIdx.x; p < cand_n; p += THREADS) {
                 if (s_cand_i[p] == s_pick_i && s_cand_v[p] == s_pick_v) {
                     s_cand_v[p] = -FLT_MAX;
                     s_cand_i[p] = 0x7fffffff;
@@ -1007,7 +1122,7 @@ __global__ void logits_softcap_topk_hist_kernel(
         float bv = -FLT_MAX;
         int32_t bi = 0x7fffffff;
         for (int i = threadIdx.x; i < vocab_size; i += THREADS) {
-            const float v = row_logits[i];
+            const float v = WRITE_BACK ? row_logits[i] : (softcap * tanhf(row_logits[i] * pre));
             const bool below_prev = (rk == 0) || (v < prev_v) || (v == prev_v && i > prev_i);
             if (below_prev && (v > bv || (v == bv && i < bi))) {
                 bv = v;
@@ -1053,6 +1168,492 @@ __global__ void logits_softcap_topk_hist_kernel(
     }
 }
 
+template <int THREADS, int K_MAX>
+__global__ void logits_softcap_topk_small_split_kernel(
+    const float* __restrict__ logits,
+    int row_stride,
+    int vocab_size,
+    float output_multiplier,
+    float softcap,
+    int topk_k,
+    int num_splits,
+    int32_t* __restrict__ part_ids,
+    float* __restrict__ part_vals
+) {
+    constexpr int WARPS = THREADS / 32;
+    __shared__ float s_val[WARPS];
+    __shared__ int32_t s_idx[WARPS];
+    __shared__ float s_pick_v;
+    __shared__ int32_t s_pick_i;
+
+    const int split_id = blockIdx.x;
+    const int row = blockIdx.y;
+    const float* row_logits = logits + static_cast<size_t>(row) * row_stride;
+    const float pre = output_multiplier / softcap;
+    const int chunk = (((vocab_size + num_splits - 1) / num_splits) + 3) & ~3;
+    const int col0 = split_id * chunk;
+    const int col1 = min(vocab_size, col0 + chunk);
+
+    float tv[K_MAX];
+    float tr[K_MAX];
+    int32_t ti[K_MAX];
+    #pragma unroll
+    for (int k = 0; k < K_MAX; ++k) {
+        tv[k] = -FLT_MAX;
+        tr[k] = -FLT_MAX;
+        ti[k] = 0x7fffffff;
+    }
+
+    auto push_cand = [&](float v, float raw, int32_t i) {
+        if (v > tv[K_MAX - 1] || (v == tv[K_MAX - 1] && i < ti[K_MAX - 1])) {
+            tv[K_MAX - 1] = v;
+            tr[K_MAX - 1] = raw;
+            ti[K_MAX - 1] = i;
+            #pragma unroll
+            for (int p = K_MAX - 1; p > 0; --p) {
+                if (tv[p] > tv[p - 1] || (tv[p] == tv[p - 1] && ti[p] < ti[p - 1])) {
+                    const float tmp_v = tv[p - 1]; tv[p - 1] = tv[p]; tv[p] = tmp_v;
+                    const float tmp_r = tr[p - 1]; tr[p - 1] = tr[p]; tr[p] = tmp_r;
+                    const int32_t tmp_i = ti[p - 1]; ti[p - 1] = ti[p]; ti[p] = tmp_i;
+                }
+            }
+        }
+    };
+
+    const float sat_raw = (pre > 0.0f) ? (3.5f / pre) : FLT_MAX;
+    const float eps_raw = (pre > 0.0f) ? (0.01f / pre) : 0.0f;
+
+    auto push_raw = [&](float raw, int32_t i) {
+        if (pre > 0.0f && tr[K_MAX - 1] < sat_raw && raw < tr[K_MAX - 1] - eps_raw) {
+            return;
+        }
+        push_cand(softcap * tanhf(raw * pre), raw, i);
+    };
+
+    if (col0 < col1) {
+        if (((vocab_size & 3) == 0) && ((row_stride & 3) == 0)) {
+            const int v0 = col0 >> 2;
+            const int v1 = col1 >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_logits);
+            for (int i4 = v0 + threadIdx.x; i4 < v1; i4 += THREADS) {
+                const float4 raw = __ldcs(row4 + i4);
+                const int base = i4 << 2;
+                push_raw(raw.x, base + 0);
+                push_raw(raw.y, base + 1);
+                push_raw(raw.z, base + 2);
+                push_raw(raw.w, base + 3);
+            }
+        } else {
+            for (int i = col0 + threadIdx.x; i < col1; i += THREADS) {
+                push_raw(row_logits[i], i);
+            }
+        }
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const size_t out_base = (static_cast<size_t>(row) * num_splits + split_id) * topk_k;
+
+    for (int rk = 0; rk < topk_k; ++rk) {
+        float bv = tv[0];
+        int32_t bi = ti[0];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[wid] = bv;
+            s_idx[wid] = bi;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            bv = (lane < WARPS) ? s_val[lane] : -FLT_MAX;
+            bi = (lane < WARPS) ? s_idx[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_pick_v = bv;
+                s_pick_i = bi;
+                part_ids[out_base + rk] = bi;
+                part_vals[out_base + rk] = bv;
+            }
+        }
+        __syncthreads();
+
+        if (ti[0] == s_pick_i && tv[0] == s_pick_v) {
+            #pragma unroll
+            for (int k = 0; k < K_MAX - 1; ++k) {
+                tv[k] = tv[k + 1];
+                ti[k] = ti[k + 1];
+            }
+            tv[K_MAX - 1] = -FLT_MAX;
+            ti[K_MAX - 1] = 0x7fffffff;
+        }
+    }
+}
+
+template <int THREADS, int L_LOCAL>
+__global__ void logits_softcap_topk_large_split_kernel(
+    const float* __restrict__ logits,
+    int row_stride,
+    int vocab_size,
+    float output_multiplier,
+    float softcap,
+    int topk_k,
+    int num_splits,
+    int32_t* __restrict__ part_ids,
+    float* __restrict__ part_vals
+) {
+    constexpr int WARPS = THREADS / 32;
+    constexpr int CAND_CAP = 2048;
+    __shared__ float s_val[WARPS];
+    __shared__ int32_t s_idx[WARPS];
+    __shared__ float s_pick_v;
+    __shared__ int32_t s_pick_i;
+    __shared__ float s_cand_v[CAND_CAP];
+    __shared__ int32_t s_cand_i[CAND_CAP];
+    __shared__ int s_cand_cnt;
+
+    const int split_id = blockIdx.x;
+    const int row = blockIdx.y;
+    const float* row_logits = logits + static_cast<size_t>(row) * row_stride;
+    const float pre = output_multiplier / softcap;
+    const float sat_raw = (pre > 0.0f) ? (3.5f / pre) : FLT_MAX;
+    const float eps_raw = (pre > 0.0f) ? (0.01f / pre) : 0.0f;
+    const int chunk = (((vocab_size + num_splits - 1) / num_splits) + 3) & ~3;
+    const int col0 = split_id * chunk;
+    const int col1 = min(vocab_size, col0 + chunk);
+
+    float tv[L_LOCAL];
+    float tr[L_LOCAL];
+    int32_t ti[L_LOCAL];
+    #pragma unroll
+    for (int k = 0; k < L_LOCAL; ++k) {
+        tv[k] = -FLT_MAX;
+        tr[k] = -FLT_MAX;
+        ti[k] = 0x7fffffff;
+    }
+
+    auto push_cand = [&](float v, float raw, int32_t i) {
+        if (v > tv[L_LOCAL - 1] || (v == tv[L_LOCAL - 1] && i < ti[L_LOCAL - 1])) {
+            tv[L_LOCAL - 1] = v;
+            tr[L_LOCAL - 1] = raw;
+            ti[L_LOCAL - 1] = i;
+            #pragma unroll
+            for (int p = L_LOCAL - 1; p > 0; --p) {
+                if (tv[p] > tv[p - 1] || (tv[p] == tv[p - 1] && ti[p] < ti[p - 1])) {
+                    const float tmp_v = tv[p - 1]; tv[p - 1] = tv[p]; tv[p] = tmp_v;
+                    const float tmp_r = tr[p - 1]; tr[p - 1] = tr[p]; tr[p] = tmp_r;
+                    const int32_t tmp_i = ti[p - 1]; ti[p - 1] = ti[p]; ti[p] = tmp_i;
+                }
+            }
+        }
+    };
+
+    auto push_raw = [&](float raw, int32_t i) {
+        if (pre > 0.0f && tr[L_LOCAL - 1] < sat_raw && raw < tr[L_LOCAL - 1] - eps_raw) {
+            return;
+        }
+        push_cand(softcap * tanhf(raw * pre), raw, i);
+    };
+
+    if (col0 < col1) {
+        if (((vocab_size & 3) == 0) && ((row_stride & 3) == 0)) {
+            const int v0 = col0 >> 2;
+            const int v1 = col1 >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_logits);
+            for (int i4 = v0 + threadIdx.x; i4 < v1; i4 += THREADS) {
+                const float4 raw = __ldcs(row4 + i4);
+                const int base = i4 << 2;
+                push_raw(raw.x, base + 0);
+                push_raw(raw.y, base + 1);
+                push_raw(raw.z, base + 2);
+                push_raw(raw.w, base + 3);
+            }
+        } else {
+            for (int i = col0 + threadIdx.x; i < col1; i += THREADS) {
+                push_raw(row_logits[i], i);
+            }
+        }
+    }
+
+    const float tail_v = tv[L_LOCAL - 1];
+    const int32_t tail_i = ti[L_LOCAL - 1];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const size_t out_base = (static_cast<size_t>(row) * num_splits + split_id) * topk_k;
+
+    for (int rk = 0; rk < topk_k; ++rk) {
+        float bv = tv[0];
+        int32_t bi = ti[0];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[wid] = bv;
+            s_idx[wid] = bi;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            bv = (lane < WARPS) ? s_val[lane] : -FLT_MAX;
+            bi = (lane < WARPS) ? s_idx[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_pick_v = bv;
+                s_pick_i = bi;
+                part_ids[out_base + rk] = bi;
+                part_vals[out_base + rk] = bv;
+            }
+        }
+        __syncthreads();
+        if (ti[0] == s_pick_i && tv[0] == s_pick_v) {
+            #pragma unroll
+            for (int k = 0; k < L_LOCAL - 1; ++k) {
+                tv[k] = tv[k + 1];
+                ti[k] = ti[k + 1];
+            }
+            tv[L_LOCAL - 1] = -FLT_MAX;
+            ti[L_LOCAL - 1] = 0x7fffffff;
+        }
+    }
+
+    const float tau_v = s_pick_v;
+    const int32_t tau_i = s_pick_i;
+    const int my_ov = (tail_v > tau_v || (tail_v == tau_v && tail_i < tau_i)) ? 1 : 0;
+    if (__syncthreads_or(my_ov) == 0) {
+        return;
+    }
+
+    if (threadIdx.x == 0) s_cand_cnt = 0;
+    __syncthreads();
+
+    auto maybe_collect = [&](float v, int32_t id) {
+        if (v > tau_v || (v == tau_v && id <= tau_i)) {
+            const int pos = atomicAdd(&s_cand_cnt, 1);
+            if (pos < CAND_CAP) {
+                s_cand_v[pos] = v;
+                s_cand_i[pos] = id;
+            }
+        }
+    };
+
+    const float tau_raw_cut = (pre > 0.0f && fabsf(tau_v) < softcap * 0.999f)
+        ? (atanhf(tau_v / softcap) / pre - eps_raw)
+        : -FLT_MAX;
+    if (col0 < col1) {
+        if (((vocab_size & 3) == 0) && ((row_stride & 3) == 0)) {
+            const int v0 = col0 >> 2;
+            const int v1 = col1 >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row_logits);
+            for (int i4 = v0 + threadIdx.x; i4 < v1; i4 += THREADS) {
+                const float4 raw = __ldcs(row4 + i4);
+                const int base = i4 << 2;
+                if (raw.x >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.x * pre), base + 0);
+                if (raw.y >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.y * pre), base + 1);
+                if (raw.z >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.z * pre), base + 2);
+                if (raw.w >= tau_raw_cut) maybe_collect(softcap * tanhf(raw.w * pre), base + 3);
+            }
+        } else {
+            for (int i = col0 + threadIdx.x; i < col1; i += THREADS) {
+                const float raw = row_logits[i];
+                if (raw >= tau_raw_cut) maybe_collect(softcap * tanhf(raw * pre), i);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int cand_n = s_cand_cnt;
+    if (cand_n <= CAND_CAP) {
+        for (int rk = 0; rk < topk_k; ++rk) {
+            float bv = -FLT_MAX;
+            int32_t bi = 0x7fffffff;
+            for (int p = threadIdx.x; p < cand_n; p += THREADS) {
+                const float v = s_cand_v[p];
+                const int32_t id = s_cand_i[p];
+                if (v > bv || (v == bv && id < bi)) {
+                    bv = v;
+                    bi = id;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_val[wid] = bv;
+                s_idx[wid] = bi;
+            }
+            __syncthreads();
+            if (wid == 0) {
+                bv = (lane < WARPS) ? s_val[lane] : -FLT_MAX;
+                bi = (lane < WARPS) ? s_idx[lane] : 0x7fffffff;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    s_pick_v = bv;
+                    s_pick_i = bi;
+                    part_ids[out_base + rk] = bi;
+                    part_vals[out_base + rk] = bv;
+                }
+            }
+            __syncthreads();
+            for (int p = threadIdx.x; p < cand_n; p += THREADS) {
+                if (s_cand_i[p] == s_pick_i && s_cand_v[p] == s_pick_v) {
+                    s_cand_v[p] = -FLT_MAX;
+                    s_cand_i[p] = 0x7fffffff;
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    float prev_v = FLT_MAX;
+    int32_t prev_i = -1;
+    for (int rk = 0; rk < topk_k; ++rk) {
+        float bv = -FLT_MAX;
+        int32_t bi = 0x7fffffff;
+        for (int i = col0 + threadIdx.x; i < col1; i += THREADS) {
+            const float v = softcap * tanhf(row_logits[i] * pre);
+            const bool below_prev = (rk == 0) || (v < prev_v) || (v == prev_v && i > prev_i);
+            if (below_prev && (v > bv || (v == bv && i < bi))) {
+                bv = v;
+                bi = i;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[wid] = bv;
+            s_idx[wid] = bi;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            bv = (lane < WARPS) ? s_val[lane] : -FLT_MAX;
+            bi = (lane < WARPS) ? s_idx[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_pick_v = bv;
+                s_pick_i = bi;
+                part_ids[out_base + rk] = bi;
+                part_vals[out_base + rk] = bv;
+            }
+        }
+        __syncthreads();
+        prev_v = s_pick_v;
+        prev_i = s_pick_i;
+    }
+}
+
+template <int SHFL_START>
+__global__ void logits_topk_merge_kernel(
+    const int32_t* __restrict__ part_ids,
+    const float* __restrict__ part_vals,
+    int topk_k,
+    int num_splits,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals
+) {
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    const size_t row_part_base = static_cast<size_t>(row) * num_splits * topk_k;
+
+    int cur = 0;
+    float cur_v = -FLT_MAX;
+    int32_t cur_i = 0x7fffffff;
+    if (lane < num_splits) {
+        const size_t idx = row_part_base + static_cast<size_t>(lane) * topk_k;
+        cur_v = part_vals[idx];
+        cur_i = part_ids[idx];
+    }
+
+    for (int rk = 0; rk < topk_k; ++rk) {
+        float bv = cur_v;
+        int32_t bi = cur_i;
+        int bs = lane;
+        #pragma unroll
+        for (int off = SHFL_START; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int os = __shfl_xor_sync(0xffffffffu, bs, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+                bs = os;
+            }
+        }
+        if (lane == 0) {
+            out_ids[static_cast<size_t>(row) * topk_k + rk] = bi;
+            out_vals[static_cast<size_t>(row) * topk_k + rk] = bv;
+        }
+        if (lane == bs && lane < num_splits) {
+            ++cur;
+            if (cur < topk_k) {
+                const size_t idx = row_part_base + static_cast<size_t>(lane) * topk_k + cur;
+                cur_v = part_vals[idx];
+                cur_i = part_ids[idx];
+            } else {
+                cur_v = -FLT_MAX;
+                cur_i = 0x7fffffff;
+            }
+        }
+    }
+}
+
 }
 
 void init_kernel_attrs() {
@@ -1080,7 +1681,12 @@ void init_kernel_attrs() {
         set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_kernel<512, 8, false>));
         set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_kernel<1024, 8, false>));
         set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_kernel<512, 8, true>));
-        set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_hist_kernel<512>));
+        set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_large_kernel<1024, 8, false>));
+        set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_large_kernel<512, 8, true>));
+        set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_small_split_kernel<512, 8>));
+        set_max_sh(reinterpret_cast<const void*>(logits_softcap_topk_large_split_kernel<512, 8>));
+        set_max_sh(reinterpret_cast<const void*>(logits_topk_merge_kernel<4>));
+        set_max_sh(reinterpret_cast<const void*>(logits_topk_merge_kernel<8>));
     });
 }
 
@@ -1324,11 +1930,42 @@ void logits_softcap_topk(
     bool write_back_logits,
     int32_t* d_topk_ids,
     float* d_topk_vals,
-    cudaStream_t stream
+    cudaStream_t stream,
+    void* scratch_buf,
+    size_t scratch_bytes
 ) {
     if (m_rows <= 0) return;
     if (topk_k <= 0 || topk_k > kMaxTopK) {
         throw std::runtime_error("logits_softcap_topk: topk_k must be in 1..64");
+    }
+    if (!write_back_logits && scratch_buf != nullptr && vocab_size >= 4096) {
+        const int num_splits = (m_rows == 1) ? 16 : 8;
+        const size_t part_elems = static_cast<size_t>(m_rows) * num_splits * topk_k;
+        const size_t ids_bytes = (part_elems * sizeof(int32_t) + 255u) & ~size_t(255);
+        const size_t vals_bytes = part_elems * sizeof(float);
+        if (ids_bytes + vals_bytes <= scratch_bytes) {
+            int32_t* part_ids = static_cast<int32_t*>(scratch_buf);
+            float* part_vals = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch_buf) + ids_bytes);
+            const dim3 grid(num_splits, m_rows);
+            if (topk_k <= 8) {
+                logits_softcap_topk_small_split_kernel<512, 8><<<grid, 512, 0, stream>>>(
+                    logits_f32, row_stride, vocab_size, output_multiplier, softcap,
+                    topk_k, num_splits, part_ids, part_vals);
+            } else {
+                logits_softcap_topk_large_split_kernel<512, 8><<<grid, 512, 0, stream>>>(
+                    logits_f32, row_stride, vocab_size, output_multiplier, softcap,
+                    topk_k, num_splits, part_ids, part_vals);
+            }
+            if (num_splits <= 8) {
+                logits_topk_merge_kernel<4><<<m_rows, 32, 0, stream>>>(
+                    part_ids, part_vals, topk_k, num_splits, d_topk_ids, d_topk_vals);
+            } else {
+                logits_topk_merge_kernel<8><<<m_rows, 32, 0, stream>>>(
+                    part_ids, part_vals, topk_k, num_splits, d_topk_ids, d_topk_vals);
+            }
+            CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
     }
     if (topk_k <= 8) {
         if (write_back_logits) {
@@ -1341,9 +1978,15 @@ void logits_softcap_topk(
                 topk_k, d_topk_ids, d_topk_vals);
         }
     } else {
-        logits_softcap_topk_hist_kernel<512><<<m_rows, 512, 0, stream>>>(
-            logits_f32, row_stride, vocab_size, output_multiplier, softcap,
-            topk_k, d_topk_ids, d_topk_vals);
+        if (write_back_logits) {
+            logits_softcap_topk_large_kernel<512, 8, true><<<m_rows, 512, 0, stream>>>(
+                logits_f32, row_stride, vocab_size, output_multiplier, softcap,
+                topk_k, d_topk_ids, d_topk_vals);
+        } else {
+            logits_softcap_topk_large_kernel<1024, 8, false><<<m_rows, 1024, 0, stream>>>(
+                logits_f32, row_stride, vocab_size, output_multiplier, softcap,
+                topk_k, d_topk_ids, d_topk_vals);
+        }
     }
     CUDA_CHECK(cudaPeekAtLastError());
 }

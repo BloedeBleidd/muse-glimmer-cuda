@@ -14,8 +14,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #if defined(__AVX512BF16__) && defined(__AVX512F__)
 #include <immintrin.h>
 #endif
@@ -58,9 +60,57 @@ inline int b64_val(unsigned char c) {
     return -1;
 }
 
+struct RawImageKey {
+    uint64_t h0 = 0;
+    uint64_t h1 = 0;
+    size_t len = 0;
+    bool operator==(const RawImageKey& o) const { return h0 == o.h0 && h1 == o.h1 && len == o.len; }
+};
+
+struct RawImageKeyHasher {
+    size_t operator()(const RawImageKey& k) const noexcept {
+        return static_cast<size_t>(k.h0 ^ (k.h1 * 0x9e3779b97f4a7c15ull) ^ (k.len * 0xbf58476d1ce4e5b9ull));
+    }
+};
+
+RawImageKey hash_raw_image_bytes(const uint8_t* data, size_t len) {
+    uint64_t h0 = 0xcbf29ce484222325ull ^ static_cast<uint64_t>(len);
+    uint64_t h1 = 0x84222325cbf29ce4ull ^ (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ull);
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, data + i, 8);
+        h0 = (h0 ^ w) * 0x100000001b3ull;
+        h1 = (h1 ^ (w + 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
+    }
+    for (; i < len; ++i) {
+        h0 = (h0 ^ data[i]) * 0x100000001b3ull;
+        h1 = (h1 ^ (static_cast<uint64_t>(data[i]) + 0x9e3779b9u)) * 0xbf58476d1ce4e5b9ull;
+    }
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33;
+    h1 ^= h1 >> 33;
+    h1 *= 0xc4ceb9fe1a85ec53ull;
+    h1 ^= h1 >> 33;
+    return RawImageKey{h0, h1, len};
+}
+
 }
 
 struct VisionEncoder::Impl {
+    static constexpr size_t kMaxProbeCache = 512;
+    static constexpr size_t kMaxPreprocCache = 8;
+    static constexpr size_t kMaxPreprocCacheBytes = size_t(64) * 1024 * 1024;
+    static constexpr size_t kMaxEncodedCache = 4;
+
+    struct PreprocCacheEntry {
+        ImageProbe probe;
+        mtmd_image_preproc_out preproc_out;
+        size_t bytes = 0;
+        std::list<RawImageKey>::iterator lru_it;
+    };
+
     mtmd_models models;
     std::unique_ptr<mtmd_backends> backends;
     std::unique_ptr<mtmd_subcontext> subctx;
@@ -68,6 +118,20 @@ struct VisionEncoder::Impl {
     int hidden_size = 6656;
     cpu_set_t phys_mask{};
     bool has_phys_mask = false;
+    std::mutex preproc_mu;
+    std::mutex probe_mu;
+    std::list<RawImageKey> probe_lru;
+    std::unordered_map<RawImageKey, std::pair<ImageProbe, std::list<RawImageKey>::iterator>, RawImageKeyHasher> probe_cache;
+    std::mutex preproc_cache_mu;
+    size_t preproc_cache_bytes = 0;
+    std::list<RawImageKey> preproc_lru;
+    std::unordered_map<RawImageKey, PreprocCacheEntry, RawImageKeyHasher> preproc_cache;
+    std::mutex encoded_mu;
+    std::list<RawImageKey> encoded_lru;
+    std::unordered_map<
+        RawImageKey,
+        std::pair<std::shared_ptr<const EncodedImage>, std::list<RawImageKey>::iterator>,
+        RawImageKeyHasher> encoded_cache;
 };
 
 VisionEncoder::VisionEncoder(
@@ -152,11 +216,19 @@ VisionEncoder::VisionEncoder(
 
 VisionEncoder::~VisionEncoder() = default;
 
-EncodedImage VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len) {
+ImageProbe VisionEncoder::probe_image_bytes(const uint8_t* data, size_t len) {
     if (!data || len == 0) {
         throw std::runtime_error("VisionEncoder: empty image buffer");
     }
-    auto t0 = std::chrono::high_resolution_clock::now();
+    const RawImageKey rkey = hash_raw_image_bytes(data, len);
+    {
+        std::lock_guard<std::mutex> lk(impl_->probe_mu);
+        auto it = impl_->probe_cache.find(rkey);
+        if (it != impl_->probe_cache.end()) {
+            impl_->probe_lru.splice(impl_->probe_lru.begin(), impl_->probe_lru, it->second.second);
+            return it->second.first;
+        }
+    }
 
     mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
     mtmd_helper_bitmap_wrapper wrap = mtmd_helper_bitmap_init_from_buf(nullptr, data, len, false, opt);
@@ -165,51 +237,219 @@ EncodedImage VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len) 
     }
     std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bmp_guard(wrap.bitmap, &mtmd_bitmap_free);
 
-    EncodedImage res;
-    res.hidden_size = impl_->hidden_size;
-    res.orig_w = static_cast<int>(mtmd_bitmap_get_nx(bmp_guard.get()));
-    res.orig_h = static_cast<int>(mtmd_bitmap_get_ny(bmp_guard.get()));
+    ImageProbe probe;
+    probe.orig_w = static_cast<int>(mtmd_bitmap_get_nx(bmp_guard.get()));
+    probe.orig_h = static_cast<int>(mtmd_bitmap_get_ny(bmp_guard.get()));
     if (const char* id = mtmd_bitmap_get_id(bmp_guard.get())) {
-        res.sha256_hex = id;
+        probe.sha256_hex = id;
     }
-    if (res.sha256_hex.size() >= 64) {
-        res.digest_lo = parse_hex64(res.sha256_hex, 0) ^ parse_hex64(res.sha256_hex, 32);
-        res.digest_hi = parse_hex64(res.sha256_hex, 16) ^ parse_hex64(res.sha256_hex, 48);
+    if (probe.sha256_hex.size() >= 64) {
+        probe.digest_lo = parse_hex64(probe.sha256_hex, 0) ^ parse_hex64(probe.sha256_hex, 32);
+        probe.digest_hi = parse_hex64(probe.sha256_hex, 16) ^ parse_hex64(probe.sha256_hex, 48);
     } else {
-        uint64_t h0 = 14695981039346656037ull, h1 = 0x9e3779b97f4a7c15ull;
-        for (size_t i = 0; i < len; ++i) {
-            h0 = (h0 ^ data[i]) * 1099511628211ull;
-            h1 = (h1 ^ (data[i] + 0x9e3779b9u)) * 14029467366897019727ull;
-        }
-        res.digest_lo = h0;
-        res.digest_hi = h1;
+        probe.digest_lo = rkey.h0;
+        probe.digest_hi = rkey.h1;
     }
 
     mtmd_image_u8 img_u8;
-    img_u8.set_size({res.orig_w, res.orig_h}, false);
+    img_u8.set_size({probe.orig_w, probe.orig_h}, false);
     const unsigned char* bmp_data = mtmd_bitmap_get_data(bmp_guard.get());
-    const size_t bmp_bytes = static_cast<size_t>(res.orig_w) * res.orig_h * 3;
+    const size_t bmp_bytes = static_cast<size_t>(probe.orig_w) * probe.orig_h * 3;
     std::vector<uint8_t> rgb_vec(bmp_data, bmp_data + bmp_bytes);
     img_u8.cpy_buf(rgb_vec);
     bmp_guard.reset();
 
-    mtmd_image_preproc_out preproc_out = impl_->preproc->preprocess(img_u8);
-    if (preproc_out.entries.empty()) {
-        throw std::runtime_error("VisionEncoder: preprocessor produced 0 entries");
+    mtmd_image_preproc_out preproc_out;
+    {
+        std::lock_guard<std::mutex> lk(impl_->preproc_mu);
+        preproc_out = impl_->preproc->preprocess(img_u8);
+        if (preproc_out.entries.empty()) {
+            throw std::runtime_error("VisionEncoder: preprocessor produced 0 entries");
+        }
+        probe.preproc_w = preproc_out.entries[0].nx();
+        probe.preproc_h = preproc_out.entries[0].ny();
+        probe.n_tokens = impl_->models.v->n_output_tokens(&preproc_out.entries[0], false);
     }
-    res.preproc_w = preproc_out.entries[0].nx();
-    res.preproc_h = preproc_out.entries[0].ny();
+
+    size_t preproc_bytes = 0;
+    for (const auto& ent : preproc_out.entries) {
+        preproc_bytes += static_cast<size_t>(ent.nx()) * static_cast<size_t>(ent.ny()) * 3 * sizeof(float);
+    }
+    if (preproc_bytes > 0 && preproc_bytes <= Impl::kMaxPreprocCacheBytes) {
+        bool already_encoded = false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->encoded_mu);
+            already_encoded = (impl_->encoded_cache.find(rkey) != impl_->encoded_cache.end());
+        }
+        if (!already_encoded) {
+            std::lock_guard<std::mutex> lk(impl_->preproc_cache_mu);
+            auto it = impl_->preproc_cache.find(rkey);
+            if (it == impl_->preproc_cache.end()) {
+                while (!impl_->preproc_lru.empty() &&
+                       (impl_->preproc_cache.size() >= Impl::kMaxPreprocCache ||
+                        impl_->preproc_cache_bytes + preproc_bytes > Impl::kMaxPreprocCacheBytes)) {
+                    auto oldest = impl_->preproc_cache.find(impl_->preproc_lru.back());
+                    impl_->preproc_lru.pop_back();
+                    if (oldest != impl_->preproc_cache.end()) {
+                        impl_->preproc_cache_bytes = (impl_->preproc_cache_bytes >= oldest->second.bytes)
+                            ? (impl_->preproc_cache_bytes - oldest->second.bytes) : 0;
+                        impl_->preproc_cache.erase(oldest);
+                    }
+                }
+                impl_->preproc_lru.push_front(rkey);
+                impl_->preproc_cache_bytes += preproc_bytes;
+                impl_->preproc_cache.emplace(
+                    rkey,
+                    Impl::PreprocCacheEntry{probe, std::move(preproc_out), preproc_bytes, impl_->preproc_lru.begin()});
+            } else {
+                impl_->preproc_lru.splice(impl_->preproc_lru.begin(), impl_->preproc_lru, it->second.lru_it);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->probe_mu);
+        auto it = impl_->probe_cache.find(rkey);
+        if (it == impl_->probe_cache.end()) {
+            if (impl_->probe_cache.size() >= Impl::kMaxProbeCache && !impl_->probe_lru.empty()) {
+                impl_->probe_cache.erase(impl_->probe_lru.back());
+                impl_->probe_lru.pop_back();
+            }
+            impl_->probe_lru.push_front(rkey);
+            impl_->probe_cache.emplace(rkey, std::make_pair(probe, impl_->probe_lru.begin()));
+        } else {
+            impl_->probe_lru.splice(impl_->probe_lru.begin(), impl_->probe_lru, it->second.second);
+        }
+    }
+    return probe;
+}
+
+std::shared_ptr<const EncodedImage> VisionEncoder::encode_image_bytes(
+    const uint8_t* data,
+    size_t len,
+    bool* cache_hit
+) {
+    if (cache_hit) *cache_hit = false;
+    if (!data || len == 0) {
+        throw std::runtime_error("VisionEncoder: empty image buffer");
+    }
+    auto t0 = std::chrono::high_resolution_clock::now();
+    const RawImageKey rkey = hash_raw_image_bytes(data, len);
+
+    auto lookup_encoded = [&]() -> std::shared_ptr<const EncodedImage> {
+        std::lock_guard<std::mutex> lk(impl_->encoded_mu);
+        auto it = impl_->encoded_cache.find(rkey);
+        if (it != impl_->encoded_cache.end()) {
+            impl_->encoded_lru.splice(impl_->encoded_lru.begin(), impl_->encoded_lru, it->second.second);
+            return it->second.first;
+        }
+        return nullptr;
+    };
+
+    if (auto hit = lookup_encoded()) {
+        if (cache_hit) *cache_hit = true;
+        return hit;
+    }
+
+    std::lock_guard<std::mutex> encode_lock(mutex_);
+    if (auto hit = lookup_encoded()) {
+        if (cache_hit) *cache_hit = true;
+        return hit;
+    }
+
+    auto res_ptr = std::make_shared<EncodedImage>();
+    EncodedImage& res = *res_ptr;
+    res.hidden_size = impl_->hidden_size;
+    mtmd_image_preproc_out preproc_out;
+    bool got_preproc = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->preproc_cache_mu);
+        auto it = impl_->preproc_cache.find(rkey);
+        if (it != impl_->preproc_cache.end()) {
+            const ImageProbe& pr = it->second.probe;
+            res.n_tokens = pr.n_tokens;
+            res.sha256_hex = pr.sha256_hex;
+            res.digest_lo = pr.digest_lo;
+            res.digest_hi = pr.digest_hi;
+            res.orig_w = pr.orig_w;
+            res.orig_h = pr.orig_h;
+            res.preproc_w = pr.preproc_w;
+            res.preproc_h = pr.preproc_h;
+            preproc_out = std::move(it->second.preproc_out);
+            impl_->preproc_cache_bytes = (impl_->preproc_cache_bytes >= it->second.bytes)
+                ? (impl_->preproc_cache_bytes - it->second.bytes) : 0;
+            impl_->preproc_lru.erase(it->second.lru_it);
+            impl_->preproc_cache.erase(it);
+            got_preproc = true;
+        }
+    }
+
+    if (!got_preproc) {
+        mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+        mtmd_helper_bitmap_wrapper wrap = mtmd_helper_bitmap_init_from_buf(nullptr, data, len, false, opt);
+        if (!wrap.bitmap) {
+            throw std::runtime_error("VisionEncoder: failed to decode image buffer (supported: png/jpg/gif/bmp/tga/pnm)");
+        }
+        std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bmp_guard(wrap.bitmap, &mtmd_bitmap_free);
+
+        res.orig_w = static_cast<int>(mtmd_bitmap_get_nx(bmp_guard.get()));
+        res.orig_h = static_cast<int>(mtmd_bitmap_get_ny(bmp_guard.get()));
+        if (const char* id = mtmd_bitmap_get_id(bmp_guard.get())) {
+            res.sha256_hex = id;
+        }
+        if (res.sha256_hex.size() >= 64) {
+            res.digest_lo = parse_hex64(res.sha256_hex, 0) ^ parse_hex64(res.sha256_hex, 32);
+            res.digest_hi = parse_hex64(res.sha256_hex, 16) ^ parse_hex64(res.sha256_hex, 48);
+        } else {
+            res.digest_lo = rkey.h0;
+            res.digest_hi = rkey.h1;
+        }
+
+        mtmd_image_u8 img_u8;
+        img_u8.set_size({res.orig_w, res.orig_h}, false);
+        const unsigned char* bmp_data = mtmd_bitmap_get_data(bmp_guard.get());
+        const size_t bmp_bytes = static_cast<size_t>(res.orig_w) * res.orig_h * 3;
+        std::vector<uint8_t> rgb_vec(bmp_data, bmp_data + bmp_bytes);
+        img_u8.cpy_buf(rgb_vec);
+        bmp_guard.reset();
+
+        std::lock_guard<std::mutex> lk(impl_->preproc_mu);
+        preproc_out = impl_->preproc->preprocess(img_u8);
+        if (preproc_out.entries.empty()) {
+            throw std::runtime_error("VisionEncoder: preprocessor produced 0 entries");
+        }
+        res.preproc_w = preproc_out.entries[0].nx();
+        res.preproc_h = preproc_out.entries[0].ny();
+        res.n_tokens = impl_->models.v->n_output_tokens(&preproc_out.entries[0], false);
+    }
 
     mtmd_image_f32_batch batch;
     batch.is_audio = false;
     batch.is_video = false;
     batch.entries = std::move(preproc_out.entries);
-    res.n_tokens = impl_->models.v->n_output_tokens(&batch.entries[0], false);
+
+    {
+        ImageProbe probe{
+            res.n_tokens, res.sha256_hex, res.digest_lo, res.digest_hi,
+            res.orig_w, res.orig_h, res.preproc_w, res.preproc_h
+        };
+        std::lock_guard<std::mutex> lk(impl_->probe_mu);
+        auto it = impl_->probe_cache.find(rkey);
+        if (it == impl_->probe_cache.end()) {
+            if (impl_->probe_cache.size() >= Impl::kMaxProbeCache && !impl_->probe_lru.empty()) {
+                impl_->probe_cache.erase(impl_->probe_lru.back());
+                impl_->probe_lru.pop_back();
+            }
+            impl_->probe_lru.push_front(rkey);
+            impl_->probe_cache.emplace(rkey, std::make_pair(std::move(probe), impl_->probe_lru.begin()));
+        } else {
+            impl_->probe_lru.splice(impl_->probe_lru.begin(), impl_->probe_lru, it->second.second);
+        }
+    }
 
     const size_t expected = static_cast<size_t>(res.n_tokens) * res.hidden_size;
     std::vector<float> out_f32(expected);
     {
-        std::lock_guard<std::mutex> lock(mutex_);
         cpu_set_t prev_mask{};
         bool restore_affinity = false;
         if (impl_->has_phys_mask && sched_getaffinity(0, sizeof(prev_mask), &prev_mask) == 0) {
@@ -284,7 +524,23 @@ EncodedImage VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len) 
 
     auto t1 = std::chrono::high_resolution_clock::now();
     res.encode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return res;
+    std::shared_ptr<const EncodedImage> out = std::move(res_ptr);
+    {
+        std::lock_guard<std::mutex> lk(impl_->encoded_mu);
+        auto it = impl_->encoded_cache.find(rkey);
+        if (it == impl_->encoded_cache.end()) {
+            if (impl_->encoded_cache.size() >= Impl::kMaxEncodedCache && !impl_->encoded_lru.empty()) {
+                impl_->encoded_cache.erase(impl_->encoded_lru.back());
+                impl_->encoded_lru.pop_back();
+            }
+            impl_->encoded_lru.push_front(rkey);
+            impl_->encoded_cache.emplace(rkey, std::make_pair(out, impl_->encoded_lru.begin()));
+        } else {
+            impl_->encoded_lru.splice(impl_->encoded_lru.begin(), impl_->encoded_lru, it->second.second);
+            out = it->second.first;
+        }
+    }
+    return out;
 }
 
 std::vector<uint8_t> VisionEncoder::decode_base64_image_uri(std::string_view uri) {

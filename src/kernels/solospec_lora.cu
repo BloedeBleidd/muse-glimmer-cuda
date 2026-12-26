@@ -300,14 +300,14 @@ void lora_b_qkv_tc_f16_kernel(
         mma_m16n8k16_f16(tot, af3, bf3);
 
         if (v0) {
-            half* ptr = dst_base + static_cast<size_t>(start + d0 + g) * dst_stride + lc0;
-            ptr[0] = __float2half_rn(__half2float(ptr[0]) + tot[0] * sc0);
-            ptr[1] = __float2half_rn(__half2float(ptr[1]) + tot[1] * sc1);
+            half2* ptr2 = reinterpret_cast<half2*>(dst_base + static_cast<size_t>(start + d0 + g) * dst_stride + lc0);
+            const float2 cur = __half22float2(*ptr2);
+            *ptr2 = __floats2half2_rn(cur.x + tot[0] * sc0, cur.y + tot[1] * sc1);
         }
         if (v1) {
-            half* ptr = dst_base + static_cast<size_t>(start + d0 + g + 8) * dst_stride + lc0;
-            ptr[0] = __float2half_rn(__half2float(ptr[0]) + tot[2] * sc0);
-            ptr[1] = __float2half_rn(__half2float(ptr[1]) + tot[3] * sc1);
+            half2* ptr2 = reinterpret_cast<half2*>(dst_base + static_cast<size_t>(start + d0 + g + 8) * dst_stride + lc0);
+            const float2 cur = __half22float2(*ptr2);
+            *ptr2 = __floats2half2_rn(cur.x + tot[2] * sc0, cur.y + tot[3] * sc1);
         }
         if (d0 + 16 < d_rows) __syncthreads();
     }
@@ -397,14 +397,14 @@ void lora_b_o_tc_f16_kernel(
         mma_m16n8k16_f16(tot, af3, bf3);
 
         if (v0) {
-            float* ptr = branch_f32 + static_cast<size_t>(start + d0 + g) * kH + c0;
-            ptr[0] += tot[0] * sc0;
-            ptr[1] += tot[1] * sc1;
+            float2* ptr2 = reinterpret_cast<float2*>(branch_f32 + static_cast<size_t>(start + d0 + g) * kH + c0);
+            const float2 cur = *ptr2;
+            *ptr2 = make_float2(cur.x + tot[0] * sc0, cur.y + tot[1] * sc1);
         }
         if (v1) {
-            float* ptr = branch_f32 + static_cast<size_t>(start + d0 + g + 8) * kH + c0;
-            ptr[0] += tot[2] * sc0;
-            ptr[1] += tot[3] * sc1;
+            float2* ptr2 = reinterpret_cast<float2*>(branch_f32 + static_cast<size_t>(start + d0 + g + 8) * kH + c0);
+            const float2 cur = *ptr2;
+            *ptr2 = make_float2(cur.x + tot[2] * sc0, cur.y + tot[3] * sc1);
         }
         if (d0 + 16 < d_rows) __syncthreads();
     }

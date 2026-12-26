@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <sstream>
 #include <stdexcept>
@@ -216,28 +217,40 @@ size_t utf8_lead_len(unsigned char b) {
     return 1;
 }
 
+size_t valid_utf8_seq_len(const unsigned char* p, size_t rem) {
+    if (rem == 0) return 0;
+    const unsigned char c = p[0];
+    if (c < 0x80u) return 1;
+    if ((c & 0xE0u) == 0xC0u) {
+        if (rem >= 2 && c >= 0xC2u && (p[1] & 0xC0u) == 0x80u) return 2;
+        return 0;
+    }
+    if ((c & 0xF0u) == 0xE0u) {
+        if (rem >= 3 && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+            if (c == 0xE0u && p[1] < 0xA0u) return 0;
+            if (c == 0xEDu && p[1] >= 0xA0u) return 0;
+            return 3;
+        }
+        return 0;
+    }
+    if ((c & 0xF8u) == 0xF0u) {
+        if (rem >= 4 && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+            if (c == 0xF0u && p[1] < 0x90u) return 0;
+            if (c > 0xF4u || (c == 0xF4u && p[1] >= 0x90u)) return 0;
+            return 4;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 bool is_valid_utf8(std::string_view s) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
     size_t i = 0, n = s.size();
     while (i < n) {
-        unsigned char c = p[i];
-        if (c < 0x80u) { ++i; continue; }
-        if ((c & 0xE0u) == 0xC0u) {
-            if (i + 1 >= n || c < 0xC2u || (p[i + 1] & 0xC0u) != 0x80u) return false;
-            i += 2;
-        } else if ((c & 0xF0u) == 0xE0u) {
-            if (i + 2 >= n || (p[i + 1] & 0xC0u) != 0x80u || (p[i + 2] & 0xC0u) != 0x80u) return false;
-            if (c == 0xE0u && p[i + 1] < 0xA0u) return false;
-            if (c == 0xEDu && p[i + 1] >= 0xA0u) return false;
-            i += 3;
-        } else if ((c & 0xF8u) == 0xF0u) {
-            if (i + 3 >= n || (p[i + 1] & 0xC0u) != 0x80u || (p[i + 2] & 0xC0u) != 0x80u || (p[i + 3] & 0xC0u) != 0x80u) return false;
-            if (c == 0xF0u && p[i + 1] < 0x90u) return false;
-            if (c > 0xF4u || (c == 0xF4u && p[i + 1] >= 0x90u)) return false;
-            i += 4;
-        } else {
-            return false;
-        }
+        const size_t step = valid_utf8_seq_len(p + i, n - i);
+        if (step == 0) return false;
+        i += step;
     }
     return true;
 }
@@ -682,8 +695,21 @@ void Tokenizer::bpe_encode_piece(std::string_view byte_level_piece, std::string_
 void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& out) const {
     if (span.empty()) return;
     auto* re = static_cast<pcre2_code*>(re_code_);
-    pcre2_match_data* md = pcre2_match_data_create_from_pattern(re, nullptr);
-    pcre2_match_context* mctx = nullptr;
+    struct MatchDataDeleter {
+        void operator()(pcre2_match_data* p) const noexcept {
+            if (p) pcre2_match_data_free(p);
+        }
+    };
+    struct MatchCtxDeleter {
+        void operator()(pcre2_match_context* p) const noexcept {
+            if (p) pcre2_match_context_free(p);
+        }
+    };
+    std::unique_ptr<pcre2_match_data, MatchDataDeleter> md(pcre2_match_data_create_from_pattern(re, nullptr));
+    if (!md) {
+        throw std::runtime_error("PCRE2 failed to allocate match_data");
+    }
+    std::unique_ptr<pcre2_match_context, MatchCtxDeleter> mctx;
     if (re_jit_ok_) {
         struct JitStackHolder {
             pcre2_jit_stack* stack = nullptr;
@@ -693,16 +719,11 @@ void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& o
             }
         };
         thread_local JitStackHolder tl_stack;
-        mctx = pcre2_match_context_create(nullptr);
+        mctx.reset(pcre2_match_context_create(nullptr));
         if (mctx && tl_stack.stack) {
-            pcre2_jit_stack_assign(mctx, nullptr, tl_stack.stack);
+            pcre2_jit_stack_assign(mctx.get(), nullptr, tl_stack.stack);
         }
     }
-    PCRE2_SIZE start = 0;
-    const PCRE2_SIZE total = span.size();
-    auto subject = reinterpret_cast<PCRE2_SPTR>(span.data());
-    const uint32_t match_opts = is_valid_utf8(span) ? PCRE2_NO_UTF_CHECK : 0u;
-
     std::string bl;
     bl.reserve(64);
     auto emit_piece = [&](std::string_view piece) {
@@ -716,37 +737,66 @@ void Tokenizer::encode_plain_span(std::string_view span, std::vector<int32_t>& o
         encode_raw_to_byte_level_into(piece, bl);
         bpe_encode_piece(bl, piece, out);
     };
-    while (start < total) {
-        int rc = (re_jit_ok_ && mctx)
-            ? pcre2_jit_match(re, subject, total, start, match_opts, md, mctx)
-            : pcre2_match(re, subject, total, start, match_opts, md, nullptr);
-        if (rc == PCRE2_ERROR_NOMATCH) {
-            emit_piece(span.substr(start));
-            break;
+
+    const bool use_jit = (re_jit_ok_ && mctx != nullptr);
+    auto run_valid_chunk = [&](std::string_view chunk) {
+        if (chunk.empty()) return;
+        PCRE2_SIZE start = 0;
+        const PCRE2_SIZE total = chunk.size();
+        auto subject = reinterpret_cast<PCRE2_SPTR>(chunk.data());
+        while (start < total) {
+            int rc = use_jit
+                ? pcre2_jit_match(re, subject, total, start, PCRE2_NO_UTF_CHECK, md.get(), mctx.get())
+                : pcre2_match(re, subject, total, start, PCRE2_NO_UTF_CHECK, md.get(), nullptr);
+            if (rc == PCRE2_ERROR_NOMATCH) {
+                emit_piece(chunk.substr(start));
+                break;
+            }
+            if (rc < 0) {
+                throw std::runtime_error("PCRE2 match error: " + std::to_string(rc));
+            }
+            PCRE2_SIZE* ovec = pcre2_get_ovector_pointer(md.get());
+            PCRE2_SIZE ms = ovec[0];
+            PCRE2_SIZE me = ovec[1];
+            if (ms > start) {
+                emit_piece(chunk.substr(start, ms - start));
+            }
+            if (me > ms) {
+                emit_piece(chunk.substr(ms, me - ms));
+            }
+            if (me == start) {
+                size_t adv = utf8_lead_len(static_cast<unsigned char>(chunk[start]));
+                start = std::min(total, start + adv);
+            } else {
+                start = me;
+            }
         }
-        if (rc < 0) {
-            if (mctx) pcre2_match_context_free(mctx);
-            pcre2_match_data_free(md);
-            throw std::runtime_error("PCRE2 match error: " + std::to_string(rc));
+    };
+
+    if (is_valid_utf8(span)) {
+        run_valid_chunk(span);
+    } else {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(span.data());
+        const size_t n = span.size();
+        size_t i = 0;
+        size_t valid_start = 0;
+        while (i < n) {
+            const size_t step = valid_utf8_seq_len(p + i, n - i);
+            if (step > 0) {
+                i += step;
+            } else {
+                if (i > valid_start) {
+                    run_valid_chunk(span.substr(valid_start, i - valid_start));
+                }
+                emit_piece(span.substr(i, 1));
+                ++i;
+                valid_start = i;
+            }
         }
-        PCRE2_SIZE* ovec = pcre2_get_ovector_pointer(md);
-        PCRE2_SIZE ms = ovec[0];
-        PCRE2_SIZE me = ovec[1];
-        if (ms > start) {
-            emit_piece(span.substr(start, ms - start));
-        }
-        if (me > ms) {
-            emit_piece(span.substr(ms, me - ms));
-        }
-        if (me == start) {
-            size_t adv = utf8_lead_len(static_cast<unsigned char>(span[start]));
-            start = std::min(total, start + adv);
-        } else {
-            start = me;
+        if (n > valid_start) {
+            run_valid_chunk(span.substr(valid_start, n - valid_start));
         }
     }
-    if (mctx) pcre2_match_context_free(mctx);
-    pcre2_match_data_free(md);
 }
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos, bool parse_special) const {

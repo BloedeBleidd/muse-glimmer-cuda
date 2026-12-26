@@ -267,8 +267,11 @@ AtemDelta AtemStreamParser::feed(int32_t token_id, std::string_view token_bytes)
 
     if (token_id == kTokStart) {
         std::string tail = flush_utf8();
-        if (!tail.empty() && state_ == AtemState::IN_USER) {
-            delta.content = std::move(tail);
+        if (!tail.empty()) {
+            if (state_ == AtemState::IN_SELF) delta.reasoning = std::move(tail);
+            else if (state_ == AtemState::IN_USER) delta.content = std::move(tail);
+            else if (state_ == AtemState::IN_COMMENTARY) delta.commentary = std::move(tail);
+            else if (state_ == AtemState::IN_TOOL) tool_buf_ += tail;
         }
         if (state_ == AtemState::IN_TOOL && !tool_buf_.empty()) {
             delta.tool_calls = parse_atem_tool_calls(tool_buf_);

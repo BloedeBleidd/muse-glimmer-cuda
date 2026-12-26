@@ -37,6 +37,13 @@ struct SamplingParams {
     int top_k = 64;
     float top_p = 0.95f;
     uint64_t seed = 42;
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+
+    bool has_penalties() const {
+        return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
 };
 
 struct SoloSpecResult {
@@ -54,7 +61,7 @@ struct SoloSpecResult {
 
 /**
  * @brief Returns the speculative tree depth assigned to sibling slot `a`.
- * @param S Total sibling slot count (0, 2, 3, or 4).
+ * @param S Total sibling slot count (0, 1, 2, 3, or 4).
  * @param a Zero-based sibling slot index.
  * @return Depth offset relative to the verifier root.
  */
@@ -62,7 +69,7 @@ int sibling_depth(int S, int a);
 
 /**
  * @brief Returns the candidate rank assigned to sibling slot `a`.
- * @param S Total sibling slot count (0, 2, 3, or 4).
+ * @param S Total sibling slot count (0, 1, 2, 3, or 4).
  * @param a Zero-based sibling slot index.
  * @return One-based rank among top candidates.
  */
@@ -121,6 +128,7 @@ StochasticVerifyOut speculative_verify_stochastic(
  * @param use_graph Enables CUDA Graph capture/replay for the speculative forward step.
  * @param on_token Optional callback invoked per emitted token; returning false stops generation cleanly.
  * @param constraint Optional deferred JSON constraint controller applied once entering `to=user`.
+ * @param prompt_tokens Optional prefilled prompt token IDs used for zero-VRAM suffix lookup on empty verifier slots.
  * @return Emitted tokens and step/throughput telemetry.
  */
 SoloSpecResult generate_solospec(
@@ -131,7 +139,8 @@ SoloSpecResult generate_solospec(
     const SamplingParams& samp,
     bool use_graph = true,
     TokenEmitCallback on_token = nullptr,
-    JsonConstraintController* constraint = nullptr
+    JsonConstraintController* constraint = nullptr,
+    const std::vector<int32_t>* prompt_tokens = nullptr
 );
 
 }

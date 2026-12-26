@@ -80,6 +80,8 @@ private:
     int lit_pos_ = 0;
     int lit_len_ = 0;
     int utf8_rem_ = 0;
+    unsigned char utf8_next_min_ = 0x80u;
+    unsigned char utf8_next_max_ = 0xBFu;
 
     bool step_byte(unsigned char c);
     void after_value();

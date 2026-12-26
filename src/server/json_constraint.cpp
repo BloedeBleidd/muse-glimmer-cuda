@@ -18,10 +18,18 @@ void JsonGrammarState::reset(RootType root) {
     lit_pos_ = 0;
     lit_len_ = 0;
     utf8_rem_ = 0;
+    utf8_next_min_ = 0x80u;
+    utf8_next_max_ = 0xBFu;
 }
 
 bool JsonGrammarState::is_complete() const {
-    return phase_ == Phase::Complete;
+    if (phase_ == Phase::Complete) return true;
+    if (stack_.empty() &&
+        (phase_ == Phase::InNumZero || phase_ == Phase::InNumInt ||
+         phase_ == Phase::InNumFrac || phase_ == Phase::InNumExpDig)) {
+        return true;
+    }
+    return false;
 }
 
 void JsonGrammarState::after_value() {
@@ -47,10 +55,12 @@ bool JsonGrammarState::step_byte(unsigned char c) {
     if (phase_ == Phase::Invalid) return false;
 
     if (utf8_rem_ > 0) {
-        if ((c & 0xC0u) != 0x80u) {
+        if (c < utf8_next_min_ || c > utf8_next_max_) {
             phase_ = Phase::Invalid;
             return false;
         }
+        utf8_next_min_ = 0x80u;
+        utf8_next_max_ = 0xBFu;
         --utf8_rem_;
         return true;
     }
@@ -204,9 +214,48 @@ bool JsonGrammarState::step_byte(unsigned char c) {
                 return false;
             }
             if (c < 0x80u) return true;
-            if ((c & 0xE0u) == 0xC0u) { utf8_rem_ = 1; return true; }
-            if ((c & 0xF0u) == 0xE0u) { utf8_rem_ = 2; return true; }
-            if ((c & 0xF8u) == 0xF0u) { utf8_rem_ = 3; return true; }
+            if (c >= 0xC2u && c <= 0xDFu) {
+                utf8_rem_ = 1;
+                utf8_next_min_ = 0x80u;
+                utf8_next_max_ = 0xBFu;
+                return true;
+            }
+            if (c == 0xE0u) {
+                utf8_rem_ = 2;
+                utf8_next_min_ = 0xA0u;
+                utf8_next_max_ = 0xBFu;
+                return true;
+            }
+            if ((c >= 0xE1u && c <= 0xECu) || (c >= 0xEEu && c <= 0xEFu)) {
+                utf8_rem_ = 2;
+                utf8_next_min_ = 0x80u;
+                utf8_next_max_ = 0xBFu;
+                return true;
+            }
+            if (c == 0xEDu) {
+                utf8_rem_ = 2;
+                utf8_next_min_ = 0x80u;
+                utf8_next_max_ = 0x9Fu;
+                return true;
+            }
+            if (c == 0xF0u) {
+                utf8_rem_ = 3;
+                utf8_next_min_ = 0x90u;
+                utf8_next_max_ = 0xBFu;
+                return true;
+            }
+            if (c >= 0xF1u && c <= 0xF3u) {
+                utf8_rem_ = 3;
+                utf8_next_min_ = 0x80u;
+                utf8_next_max_ = 0xBFu;
+                return true;
+            }
+            if (c == 0xF4u) {
+                utf8_rem_ = 3;
+                utf8_next_min_ = 0x80u;
+                utf8_next_max_ = 0x8Fu;
+                return true;
+            }
             phase_ = Phase::Invalid;
             return false;
 

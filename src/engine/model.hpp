@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -103,14 +104,16 @@ public:
      * @param topk_k Optional number of top logits to write (1..`ops::kMaxTopK`), or 0 for argmax only.
      * @param out_topk_ids Optional host buffer receiving `topk_k` token IDs if non-null.
      * @param out_topk_vals Optional host buffer receiving `topk_k` softcapped logit values if non-null.
-     * @return Argmax next token ID, or -1 if `tokens` is empty.
+     * @param should_cancel Optional predicate polled between chunks; cancels and resets KV when returning true.
+     * @return Argmax next token ID, -1 if `tokens` is empty, or -2 if cancelled.
      */
     int32_t prefill(
         const std::vector<int32_t>& tokens,
         const std::vector<ImageSpan>& image_spans = {},
         int topk_k = 0,
         int32_t* out_topk_ids = nullptr,
-        float* out_topk_vals = nullptr
+        float* out_topk_vals = nullptr,
+        const std::function<bool()>& should_cancel = {}
     );
 
     /**
@@ -202,6 +205,7 @@ private:
 
     void* work_union_ = nullptr;
     size_t work_bytes_ = 0;
+    size_t l2_persist_bytes_ = 0;
     float* splitk_partial_o_ = nullptr;
     float2* splitk_partial_ml_ = nullptr;
 

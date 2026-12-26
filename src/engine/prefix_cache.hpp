@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <unordered_map>
@@ -99,6 +100,17 @@ public:
     PrefixCache& operator=(const PrefixCache&) = delete;
 
     /**
+     * @brief Computes the longest cached prefix length strictly shorter than `tokens.size()` without mutating GPU or cache state.
+     * @param tokens Prompt token sequence.
+     * @param image_spans Image spans aligned with `tokens` for collision-free matching.
+     * @return Matched prefix length in tokens (`0` if no cached snapshot matches).
+     */
+    int peek_best_prefix_len(
+        const std::vector<int32_t>& tokens,
+        const std::vector<ImageSpan>& image_spans
+    ) const;
+
+    /**
      * @brief Restores the longest matching cached prefix from RAM or SSD strictly shorter than `tokens.size()`.
      * @param engine Target engine whose GPU KV pools and `committed_len()` are updated on hit.
      * @param tokens Prompt token sequence; leaves at least one suffix token for logit computation.
@@ -112,12 +124,55 @@ public:
     );
 
     /**
+     * @brief Opaque staged disk persistence batch produced under GPU lock and flushed to SSD lock-free of GPU.
+     */
+    struct DiskPersistTask {
+        struct Impl;
+        std::unique_ptr<Impl> impl;
+        DiskPersistTask();
+        ~DiskPersistTask();
+        DiskPersistTask(DiskPersistTask&&) noexcept;
+        DiskPersistTask& operator=(DiskPersistTask&&) noexcept;
+        DiskPersistTask(const DiskPersistTask&) = delete;
+        DiskPersistTask& operator=(const DiskPersistTask&) = delete;
+        bool empty() const;
+    };
+
+    /**
+     * @brief Saves uncached 512-token global KV blocks and optionally a 1:1 SWA snapshot into RAM and stages SSD persistence.
+     * @param engine Source engine whose committed KV cache is copied via pinned async DMA.
+     * @param tokens Token sequence with `tokens.size() >= engine.committed_len()`.
+     * @param image_spans Image spans aligned with `tokens`.
+     * @param save_swa_snapshot If true, stores the SWA ring and partial global tail in RAM.
+     * @param persist_swa_to_disk If true and L3 SSD tier is enabled, stages the SWA snapshot for disk write.
+     * @param persist_blocks_to_disk If true and L3 SSD tier is enabled, stages global blocks for disk write.
+     * @param out_task Optional output receiving staged disk writes to be flushed later via `persist_staged()`.
+     * @return Elapsed RAM staging time in milliseconds.
+     */
+    double stage_save_state(
+        MuseGlimmerEngine& engine,
+        const std::vector<int32_t>& tokens,
+        const std::vector<ImageSpan>& image_spans,
+        bool save_swa_snapshot,
+        bool persist_swa_to_disk,
+        bool persist_blocks_to_disk,
+        DiskPersistTask* out_task
+    );
+
+    /**
+     * @brief Flushes a staged disk persistence batch to the L3 SSD tier without blocking GPU inference.
+     * @param task Staged persistence batch produced by `stage_save_state()`.
+     */
+    void persist_staged(DiskPersistTask&& task);
+
+    /**
      * @brief Saves uncached 512-token global KV blocks and optionally a 1:1 SWA snapshot at `engine.committed_len()`.
      * @param engine Source engine whose committed KV cache is copied via pinned async DMA.
      * @param tokens Token sequence with `tokens.size() >= engine.committed_len()`.
      * @param image_spans Image spans aligned with `tokens`.
      * @param save_swa_snapshot If true, stores the SWA ring and partial global tail in RAM.
      * @param persist_swa_to_disk If true and L3 SSD tier is enabled, writes the SWA snapshot to disk.
+     * @param persist_blocks_to_disk If true and L3 SSD tier is enabled, writes global blocks to disk.
      * @return Elapsed save time in milliseconds.
      */
     double save_state(
@@ -125,7 +180,8 @@ public:
         const std::vector<int32_t>& tokens,
         const std::vector<ImageSpan>& image_spans,
         bool save_swa_snapshot = true,
-        bool persist_swa_to_disk = true
+        bool persist_swa_to_disk = true,
+        bool persist_blocks_to_disk = true
     );
 
     /**
@@ -209,8 +265,9 @@ private:
 
     struct GlobalBlock {
         Hash128 hash{};
-        RawBuffer data;
+        std::shared_ptr<const RawBuffer> data;
         size_t bytes = 0;
+        uint64_t last_used = 0;
         std::list<Hash128>::iterator lru_it;
     };
 
@@ -224,26 +281,43 @@ private:
             return Hash128Hasher{}(k.hash) ^ (static_cast<size_t>(k.n_snap) * 0x9e3779b97f4a7c15ull);
         }
     };
+    struct SwaSnapPayload {
+        RawBuffer swa_ring;
+        RawBuffer tail_global;
+    };
     struct SwaSnapshot {
         SnapKey key{};
         int tail_pages = 0;
-        RawBuffer swa_ring;
-        RawBuffer tail_global;
+        std::shared_ptr<const SwaSnapPayload> payload;
         size_t bytes = 0;
+        uint64_t last_used = 0;
         std::list<SnapKey>::iterator lru_it;
     };
 
     struct DiskBlockEntry {
         std::string path;
         size_t bytes = 0;
+        uint64_t last_used = 0;
         std::list<Hash128>::iterator lru_it;
     };
     struct DiskSnapEntry {
         std::string path;
         size_t bytes = 0;
         int tail_pages = 0;
+        uint64_t last_used = 0;
         std::list<SnapKey>::iterator lru_it;
     };
+
+    struct PrefixMatch {
+        bool found = false;
+        bool snap_in_ram = false;
+        SnapKey best_key{};
+        std::vector<Hash128> bhashes;
+    };
+
+    mutable std::mutex mu_;
+    std::mutex disk_io_mu_;
+    std::atomic<uint64_t> tmp_seq_{0};
 
     size_t max_bytes_;
     std::string disk_dir_;
@@ -258,6 +332,9 @@ private:
     uint64_t evictions_ = 0;
     uint64_t disk_hits_ = 0;
     uint64_t disk_writes_ = 0;
+    uint64_t ram_lru_clock_ = 0;
+    uint64_t disk_lru_clock_ = 0;
+    bool disk_manifest_dirty_ = false;
 
     std::atomic<size_t> stat_used_bytes_{0};
     std::atomic<size_t> stat_num_blocks_{0};
@@ -290,14 +367,26 @@ private:
     cudaEvent_t dma_ev_[2] = {nullptr, nullptr};
 
     bool disk_enabled() const { return !disk_dir_.empty() && disk_max_bytes_ > 0; }
+    PrefixMatch find_best_prefix(
+        const std::vector<int32_t>& tokens,
+        const std::vector<ImageSpan>& image_spans
+    ) const;
     void ensure_dma_buffers();
     void ensure_copy_pool();
     void init_disk_tier();
-    void evict_until_fit(size_t extra_bytes);
-    void evict_disk_until_fit(size_t extra_bytes);
-    bool persist_block(const GlobalBlock& blk);
-    bool persist_snapshot(const SwaSnapshot& sn);
-    bool load_block_from_disk(const Hash128& hash, GlobalBlock& out);
+    std::string make_tmp_path(const std::string& final_path);
+    bool write_block_file(const Hash128& hash, const RawBuffer& data, std::string& out_final_path);
+    bool write_snapshot_file(const SnapKey& key, int tail_pages, const SwaSnapPayload& payload, std::string& out_final_path);
+    void write_manifest_unlocked(const std::vector<uint8_t>& manifest_bytes);
+    std::vector<uint8_t> take_dirty_manifest_locked();
+    void flush_manifest_locked();
+    void flush_manifest_under_disk_lock();
+    void evict_until_fit(
+        size_t extra_bytes,
+        uint64_t protect_after_ts = 0,
+        std::vector<GlobalBlock>* evicted_protected = nullptr
+    );
+    void evict_disk_until_fit(size_t extra_bytes, std::vector<std::string>* paths_to_unlink = nullptr);
     bool load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out);
     void publish_stats();
 };

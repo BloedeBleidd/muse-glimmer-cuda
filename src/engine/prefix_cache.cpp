@@ -73,6 +73,9 @@ constexpr uint32_t kDiskVersion = 1;
 constexpr uint32_t kDiskKindBlock = 1;
 constexpr uint32_t kDiskKindSnap = 2;
 
+constexpr uint64_t kLruManifestMagic = 0x4C52553145474D01ull;
+constexpr uint32_t kLruManifestVersion = 1;
+
 struct DiskFileHeader {
     uint64_t magic = 0;
     uint32_t version = 0;
@@ -85,6 +88,23 @@ struct DiskFileHeader {
     uint64_t payload_bytes = 0;
 };
 static_assert(sizeof(DiskFileHeader) == 56, "Unexpected DiskFileHeader size");
+
+struct LruManifestHeader {
+    uint64_t magic = 0;
+    uint32_t version = 0;
+    uint32_t count = 0;
+    uint64_t fingerprint = 0;
+};
+static_assert(sizeof(LruManifestHeader) == 24, "Unexpected LruManifestHeader size");
+
+struct LruManifestEntry {
+    uint64_t last_used = 0;
+    uint64_t hash_lo = 0;
+    uint64_t hash_hi = 0;
+    int32_t n_snap = 0;
+    uint32_t is_snap = 0;
+};
+static_assert(sizeof(LruManifestEntry) == 32, "Unexpected LruManifestEntry size");
 
 bool write_all_fd(int fd, const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -138,6 +158,10 @@ std::string block_file_path(const std::string& disk_dir, const Hash128& h) {
 
 std::string snap_file_path(const std::string& disk_dir, int32_t n_snap, const Hash128& h) {
     return disk_dir + "/snaps/" + std::to_string(n_snap) + "_" + format_hash128(h) + ".snp";
+}
+
+std::string manifest_file_path(const std::string& disk_dir) {
+    return disk_dir + "/lru.idx";
 }
 
 int64_t mtime_ns(const struct stat& st) {
@@ -295,6 +319,7 @@ PrefixCache::PrefixCache(
 }
 
 PrefixCache::~PrefixCache() {
+    flush_manifest_under_disk_lock();
     for (int i = 0; i < 2; ++i) {
         if (dma_ev_[i]) cudaEventDestroy(dma_ev_[i]);
         if (dma_buf_[i]) cudaFreeHost(dma_buf_[i]);
@@ -304,6 +329,32 @@ PrefixCache::~PrefixCache() {
         close(disk_lock_fd_);
         disk_lock_fd_ = -1;
     }
+}
+
+struct PrefixCache::DiskPersistTask::Impl {
+    bool persist_blocks = false;
+    bool persist_snap = false;
+    bool has_snap = false;
+    SnapKey skey{};
+    int tail_pages = 0;
+    size_t snap_bytes = 0;
+    std::shared_ptr<const SwaSnapPayload> snap_payload;
+    std::vector<Hash128> bhashes;
+    struct PendingBlock {
+        Hash128 hash{};
+        std::shared_ptr<const RawBuffer> data;
+        size_t bytes = 0;
+    };
+    std::vector<PendingBlock> blocks_to_write;
+};
+
+PrefixCache::DiskPersistTask::DiskPersistTask() = default;
+PrefixCache::DiskPersistTask::~DiskPersistTask() = default;
+PrefixCache::DiskPersistTask::DiskPersistTask(DiskPersistTask&&) noexcept = default;
+PrefixCache::DiskPersistTask& PrefixCache::DiskPersistTask::operator=(DiskPersistTask&&) noexcept = default;
+
+bool PrefixCache::DiskPersistTask::empty() const {
+    return !impl || (!impl->persist_blocks && !impl->persist_snap);
 }
 
 struct PrefixCache::CopyPool {
@@ -481,29 +532,181 @@ void PrefixCache::init_disk_tier() {
 
     scan_dir(blocks_dir, kDiskKindBlock, ".blk");
     scan_dir(snaps_dir, kDiskKindSnap, ".snp");
-
-    std::sort(found_blocks.begin(), found_blocks.end(),
-              [](const ScannedBlock& a, const ScannedBlock& b) { return a.mtime > b.mtime; });
-    std::sort(found_snaps.begin(), found_snaps.end(),
-              [](const ScannedSnap& a, const ScannedSnap& b) { return a.mtime > b.mtime; });
-
-    for (const auto& b : found_blocks) {
-        if (disk_blocks_.count(b.hash)) continue;
-        disk_block_lru_.push_back(b.hash);
-        auto it = std::prev(disk_block_lru_.end());
-        disk_blocks_.emplace(b.hash, DiskBlockEntry{b.path, b.bytes, it});
-        disk_used_bytes_ += b.bytes;
+    {
+        std::error_code ec;
+        for (const auto& ent : fs::directory_iterator(disk_dir_, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            const std::string fname = ent.path().filename().string();
+            if (fname.starts_with("lru.idx.tmp.")) {
+                unlink(ent.path().c_str());
+            }
+        }
     }
-    for (const auto& s : found_snaps) {
-        if (disk_snapshots_.count(s.key)) continue;
-        disk_snap_lru_.push_back(s.key);
-        auto it = std::prev(disk_snap_lru_.end());
-        disk_snapshots_.emplace(s.key, DiskSnapEntry{s.path, s.bytes, s.tail_pages, it});
-        disk_used_bytes_ += s.bytes;
+
+    std::unordered_map<Hash128, uint64_t, Hash128Hasher> manifest_blk_ts;
+    std::unordered_map<SnapKey, uint64_t, SnapKeyHasher> manifest_snap_ts;
+    bool loaded_manifest = false;
+    {
+        const std::string mpath = manifest_file_path(disk_dir_);
+        struct stat mst{};
+        if (stat(mpath.c_str(), &mst) == 0 && static_cast<size_t>(mst.st_size) >= sizeof(LruManifestHeader)) {
+            int fd = open(mpath.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                LruManifestHeader mhdr{};
+                if (read_all_fd(fd, &mhdr, sizeof(mhdr)) &&
+                    mhdr.magic == kLruManifestMagic &&
+                    mhdr.version == kLruManifestVersion &&
+                    (model_fingerprint_ == 0 || mhdr.fingerprint == model_fingerprint_) &&
+                    static_cast<size_t>(mst.st_size) ==
+                        sizeof(LruManifestHeader) + static_cast<size_t>(mhdr.count) * sizeof(LruManifestEntry)) {
+                    std::vector<LruManifestEntry> entries(mhdr.count);
+                    const bool ok = (mhdr.count == 0) ||
+                        read_all_fd(fd, entries.data(), entries.size() * sizeof(LruManifestEntry));
+                    if (ok) {
+                        loaded_manifest = true;
+                        manifest_blk_ts.reserve(entries.size());
+                        manifest_snap_ts.reserve(entries.size());
+                        for (const auto& e : entries) {
+                            if (e.is_snap) {
+                                manifest_snap_ts[SnapKey{e.n_snap, Hash128{e.hash_lo, e.hash_hi}}] = e.last_used;
+                            } else {
+                                manifest_blk_ts[Hash128{e.hash_lo, e.hash_hi}] = e.last_used;
+                            }
+                        }
+                    }
+                }
+                close(fd);
+            }
+        }
+    }
+
+    struct CombinedItem {
+        bool in_manifest = false;
+        uint64_t manifest_ts = 0;
+        int64_t mtime = 0;
+        bool is_snap = false;
+        size_t idx = 0;
+    };
+    std::vector<CombinedItem> all_items;
+    all_items.reserve(found_blocks.size() + found_snaps.size());
+    bool any_missing_from_manifest = false;
+    for (size_t i = 0; i < found_blocks.size(); ++i) {
+        auto mit = manifest_blk_ts.find(found_blocks[i].hash);
+        const bool in_m = (mit != manifest_blk_ts.end());
+        if (!in_m) any_missing_from_manifest = true;
+        all_items.push_back(CombinedItem{in_m, in_m ? mit->second : 0, found_blocks[i].mtime, false, i});
+    }
+    for (size_t i = 0; i < found_snaps.size(); ++i) {
+        auto mit = manifest_snap_ts.find(found_snaps[i].key);
+        const bool in_m = (mit != manifest_snap_ts.end());
+        if (!in_m) any_missing_from_manifest = true;
+        all_items.push_back(CombinedItem{in_m, in_m ? mit->second : 0, found_snaps[i].mtime, true, i});
+    }
+    std::sort(all_items.begin(), all_items.end(),
+              [](const CombinedItem& a, const CombinedItem& b) {
+                  if (a.in_manifest != b.in_manifest) return a.in_manifest;
+                  if (a.in_manifest) {
+                      if (a.manifest_ts != b.manifest_ts) return a.manifest_ts < b.manifest_ts;
+                      return a.is_snap && !b.is_snap;
+                  }
+                  if (a.mtime != b.mtime) return a.mtime < b.mtime;
+                  return a.is_snap && !b.is_snap;
+              });
+
+    for (const auto& item : all_items) {
+        const uint64_t ts = ++disk_lru_clock_;
+        if (!item.is_snap) {
+            const auto& b = found_blocks[item.idx];
+            if (disk_blocks_.count(b.hash)) continue;
+            disk_block_lru_.push_front(b.hash);
+            disk_blocks_.emplace(b.hash, DiskBlockEntry{b.path, b.bytes, ts, disk_block_lru_.begin()});
+            disk_used_bytes_ += b.bytes;
+        } else {
+            const auto& s = found_snaps[item.idx];
+            if (disk_snapshots_.count(s.key)) continue;
+            disk_snap_lru_.push_front(s.key);
+            disk_snapshots_.emplace(s.key, DiskSnapEntry{s.path, s.bytes, s.tail_pages, ts, disk_snap_lru_.begin()});
+            disk_used_bytes_ += s.bytes;
+        }
     }
 
     evict_disk_until_fit(0);
+    if (!loaded_manifest || any_missing_from_manifest ||
+        manifest_blk_ts.size() != disk_blocks_.size() ||
+        manifest_snap_ts.size() != disk_snapshots_.size()) {
+        disk_manifest_dirty_ = true;
+    }
     publish_stats();
+    flush_manifest_under_disk_lock();
+}
+
+std::string PrefixCache::make_tmp_path(const std::string& final_path) {
+    const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+    return final_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq);
+}
+
+void PrefixCache::write_manifest_unlocked(const std::vector<uint8_t>& manifest_bytes) {
+    if (!disk_enabled() || manifest_bytes.empty()) return;
+    const std::string final_path = manifest_file_path(disk_dir_);
+    const std::string tmp_path = make_tmp_path(final_path);
+    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    const bool ok = write_all_fd(fd, manifest_bytes.data(), manifest_bytes.size());
+    const bool closed_ok = (close(fd) == 0);
+    if (!ok || !closed_ok) {
+        unlink(tmp_path.c_str());
+        return;
+    }
+    if (rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        unlink(tmp_path.c_str());
+    }
+}
+
+std::vector<uint8_t> PrefixCache::take_dirty_manifest_locked() {
+    std::vector<uint8_t> buf;
+    if (!disk_manifest_dirty_) return buf;
+    std::vector<LruManifestEntry> entries;
+    entries.reserve(disk_blocks_.size() + disk_snapshots_.size());
+    for (const auto& [h, ent] : disk_blocks_) {
+        entries.push_back(LruManifestEntry{ent.last_used, h.lo, h.hi, 0, 0});
+    }
+    for (const auto& [k, ent] : disk_snapshots_) {
+        entries.push_back(LruManifestEntry{ent.last_used, k.hash.lo, k.hash.hi, k.n_snap, 1});
+    }
+    std::sort(entries.begin(), entries.end(), [](const LruManifestEntry& a, const LruManifestEntry& b) {
+        if (a.last_used != b.last_used) return a.last_used < b.last_used;
+        return a.is_snap > b.is_snap;
+    });
+    LruManifestHeader hdr{};
+    hdr.magic = kLruManifestMagic;
+    hdr.version = kLruManifestVersion;
+    hdr.count = static_cast<uint32_t>(entries.size());
+    hdr.fingerprint = model_fingerprint_;
+    buf.resize(sizeof(hdr) + entries.size() * sizeof(LruManifestEntry));
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    if (!entries.empty()) {
+        std::memcpy(buf.data() + sizeof(hdr), entries.data(), entries.size() * sizeof(LruManifestEntry));
+    }
+    disk_manifest_dirty_ = false;
+    return buf;
+}
+
+void PrefixCache::flush_manifest_locked() {
+    while (true) {
+        std::vector<uint8_t> buf;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            buf = take_dirty_manifest_locked();
+        }
+        if (buf.empty()) break;
+        write_manifest_unlocked(buf);
+    }
+}
+
+void PrefixCache::flush_manifest_under_disk_lock() {
+    if (!disk_enabled()) return;
+    std::lock_guard<std::mutex> dlk(disk_io_mu_);
+    flush_manifest_locked();
 }
 
 void PrefixCache::publish_stats() {
@@ -520,48 +723,53 @@ void PrefixCache::publish_stats() {
     stat_disk_writes_.store(disk_writes_, std::memory_order_relaxed);
 }
 
-void PrefixCache::evict_disk_until_fit(size_t extra_bytes) {
+void PrefixCache::evict_disk_until_fit(size_t extra_bytes, std::vector<std::string>* paths_to_unlink) {
     if (!disk_enabled() || extra_bytes > disk_max_bytes_) return;
     while (disk_used_bytes_ + extra_bytes > disk_max_bytes_) {
-        if (!disk_snap_lru_.empty() && (disk_snap_lru_.size() > 1 || disk_block_lru_.empty())) {
+        const bool has_snap = !disk_snap_lru_.empty();
+        const bool has_blk = !disk_block_lru_.empty();
+        if (!has_snap && !has_blk) break;
+        bool evict_snap = false;
+        if (has_snap && has_blk) {
+            const auto sit = disk_snapshots_.find(disk_snap_lru_.back());
+            const auto bit = disk_blocks_.find(disk_block_lru_.back());
+            const uint64_t s_ts = (sit != disk_snapshots_.end()) ? sit->second.last_used : 0;
+            const uint64_t b_ts = (bit != disk_blocks_.end()) ? bit->second.last_used : 0;
+            evict_snap = (s_ts <= b_ts);
+        } else {
+            evict_snap = has_snap;
+        }
+        if (evict_snap) {
             SnapKey k = disk_snap_lru_.back();
             disk_snap_lru_.pop_back();
             auto it = disk_snapshots_.find(k);
             if (it != disk_snapshots_.end()) {
-                unlink(it->second.path.c_str());
+                if (paths_to_unlink) paths_to_unlink->push_back(it->second.path);
+                else unlink(it->second.path.c_str());
                 disk_used_bytes_ = (disk_used_bytes_ >= it->second.bytes) ? (disk_used_bytes_ - it->second.bytes) : 0;
                 disk_snapshots_.erase(it);
                 ++evictions_;
+                disk_manifest_dirty_ = true;
             }
-        } else if (!disk_block_lru_.empty()) {
+        } else {
             Hash128 h = disk_block_lru_.back();
             disk_block_lru_.pop_back();
             auto it = disk_blocks_.find(h);
             if (it != disk_blocks_.end()) {
-                unlink(it->second.path.c_str());
+                if (paths_to_unlink) paths_to_unlink->push_back(it->second.path);
+                else unlink(it->second.path.c_str());
                 disk_used_bytes_ = (disk_used_bytes_ >= it->second.bytes) ? (disk_used_bytes_ - it->second.bytes) : 0;
                 disk_blocks_.erase(it);
                 ++evictions_;
+                disk_manifest_dirty_ = true;
             }
-        } else {
-            break;
         }
     }
 }
 
-bool PrefixCache::persist_block(const GlobalBlock& blk) {
-    if (!disk_enabled() || blk.bytes == 0 || blk.bytes > disk_max_bytes_) return false;
-    auto existing = disk_blocks_.find(blk.hash);
-    if (existing != disk_blocks_.end()) {
-        disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, existing->second.lru_it);
-        return true;
-    }
-
-    evict_disk_until_fit(blk.bytes);
-    if (disk_used_bytes_ + blk.bytes > disk_max_bytes_) return false;
-
-    const std::string final_path = block_file_path(disk_dir_, blk.hash);
-    const std::string tmp_path = final_path + ".tmp." + std::to_string(getpid());
+bool PrefixCache::write_block_file(const Hash128& hash, const RawBuffer& data, std::string& out_final_path) {
+    out_final_path = block_file_path(disk_dir_, hash);
+    const std::string tmp_path = make_tmp_path(out_final_path);
     int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return false;
 
@@ -570,42 +778,32 @@ bool PrefixCache::persist_block(const GlobalBlock& blk) {
     hdr.version = kDiskVersion;
     hdr.kind = kDiskKindBlock;
     hdr.fingerprint = model_fingerprint_;
-    hdr.hash_lo = blk.hash.lo;
-    hdr.hash_hi = blk.hash.hi;
-    hdr.payload_bytes = static_cast<uint64_t>(blk.data.size());
+    hdr.hash_lo = hash.lo;
+    hdr.hash_hi = hash.hi;
+    hdr.payload_bytes = static_cast<uint64_t>(data.size());
 
     const bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
-                    write_all_fd(fd, blk.data.data(), blk.data.size());
+                    write_all_fd(fd, data.data(), data.size());
     const bool closed_ok = (close(fd) == 0);
     if (!ok || !closed_ok) {
         unlink(tmp_path.c_str());
         return false;
     }
-    if (rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+    if (rename(tmp_path.c_str(), out_final_path.c_str()) != 0) {
         unlink(tmp_path.c_str());
         return false;
     }
-
-    disk_block_lru_.push_front(blk.hash);
-    disk_blocks_.emplace(blk.hash, DiskBlockEntry{final_path, blk.bytes, disk_block_lru_.begin()});
-    disk_used_bytes_ += blk.bytes;
-    ++disk_writes_;
     return true;
 }
 
-bool PrefixCache::persist_snapshot(const SwaSnapshot& sn) {
-    if (!disk_enabled() || sn.bytes == 0 || sn.bytes > disk_max_bytes_) return false;
-    auto existing = disk_snapshots_.find(sn.key);
-    if (existing != disk_snapshots_.end()) {
-        disk_snap_lru_.splice(disk_snap_lru_.begin(), disk_snap_lru_, existing->second.lru_it);
-        return true;
-    }
-
-    evict_disk_until_fit(sn.bytes);
-    if (disk_used_bytes_ + sn.bytes > disk_max_bytes_) return false;
-
-    const std::string final_path = snap_file_path(disk_dir_, sn.key.n_snap, sn.key.hash);
-    const std::string tmp_path = final_path + ".tmp." + std::to_string(getpid());
+bool PrefixCache::write_snapshot_file(
+    const SnapKey& key,
+    int tail_pages,
+    const SwaSnapPayload& payload,
+    std::string& out_final_path
+) {
+    out_final_path = snap_file_path(disk_dir_, key.n_snap, key.hash);
+    const std::string tmp_path = make_tmp_path(out_final_path);
     int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return false;
 
@@ -614,71 +812,26 @@ bool PrefixCache::persist_snapshot(const SwaSnapshot& sn) {
     hdr.version = kDiskVersion;
     hdr.kind = kDiskKindSnap;
     hdr.fingerprint = model_fingerprint_;
-    hdr.hash_lo = sn.key.hash.lo;
-    hdr.hash_hi = sn.key.hash.hi;
-    hdr.n_snap = sn.key.n_snap;
-    hdr.tail_pages = sn.tail_pages;
-    hdr.payload_bytes = static_cast<uint64_t>(sn.swa_ring.size() + sn.tail_global.size());
+    hdr.hash_lo = key.hash.lo;
+    hdr.hash_hi = key.hash.hi;
+    hdr.n_snap = key.n_snap;
+    hdr.tail_pages = tail_pages;
+    hdr.payload_bytes = static_cast<uint64_t>(payload.swa_ring.size() + payload.tail_global.size());
 
     bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
-              write_all_fd(fd, sn.swa_ring.data(), sn.swa_ring.size());
-    if (ok && !sn.tail_global.empty()) {
-        ok = write_all_fd(fd, sn.tail_global.data(), sn.tail_global.size());
+              write_all_fd(fd, payload.swa_ring.data(), payload.swa_ring.size());
+    if (ok && !payload.tail_global.empty()) {
+        ok = write_all_fd(fd, payload.tail_global.data(), payload.tail_global.size());
     }
     const bool closed_ok = (close(fd) == 0);
     if (!ok || !closed_ok) {
         unlink(tmp_path.c_str());
         return false;
     }
-    if (rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+    if (rename(tmp_path.c_str(), out_final_path.c_str()) != 0) {
         unlink(tmp_path.c_str());
         return false;
     }
-
-    disk_snap_lru_.push_front(sn.key);
-    disk_snapshots_.emplace(sn.key, DiskSnapEntry{final_path, sn.bytes, sn.tail_pages, disk_snap_lru_.begin()});
-    disk_used_bytes_ += sn.bytes;
-    ++disk_writes_;
-    return true;
-}
-
-bool PrefixCache::load_block_from_disk(const Hash128& hash, GlobalBlock& out) {
-    auto it = disk_blocks_.find(hash);
-    if (it == disk_blocks_.end()) return false;
-    const std::string path = it->second.path;
-    const size_t expected_bytes = it->second.bytes;
-
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        disk_block_lru_.erase(it->second.lru_it);
-        disk_used_bytes_ = (disk_used_bytes_ >= expected_bytes) ? (disk_used_bytes_ - expected_bytes) : 0;
-        disk_blocks_.erase(it);
-        return false;
-    }
-
-    DiskFileHeader hdr{};
-    out.hash = hash;
-    out.bytes = expected_bytes;
-    out.data.allocate(expected_bytes);
-    const bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
-                    hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
-                    hdr.kind == kDiskKindBlock &&
-                    (model_fingerprint_ == 0 || hdr.fingerprint == model_fingerprint_) &&
-                    hdr.hash_lo == hash.lo && hdr.hash_hi == hash.hi &&
-                    hdr.payload_bytes == expected_bytes &&
-                    read_all_fd(fd, out.data.data(), expected_bytes);
-    close(fd);
-
-    if (!ok) {
-        unlink(path.c_str());
-        disk_block_lru_.erase(it->second.lru_it);
-        disk_used_bytes_ = (disk_used_bytes_ >= expected_bytes) ? (disk_used_bytes_ - expected_bytes) : 0;
-        disk_blocks_.erase(it);
-        return false;
-    }
-
-    utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
-    disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, it->second.lru_it);
     return true;
 }
 
@@ -696,15 +849,14 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
         disk_snap_lru_.erase(it->second.lru_it);
         disk_used_bytes_ = (disk_used_bytes_ >= expected_bytes) ? (disk_used_bytes_ - expected_bytes) : 0;
         disk_snapshots_.erase(it);
+        disk_manifest_dirty_ = true;
         return false;
     }
 
+    auto pay = std::make_shared<SwaSnapPayload>();
+    pay->swa_ring.allocate(swa_total);
+    pay->tail_global.allocate(tail_bytes);
     DiskFileHeader hdr{};
-    out.key = key;
-    out.tail_pages = expected_tail_pages;
-    out.bytes = expected_bytes;
-    out.swa_ring.allocate(swa_total);
-    out.tail_global.allocate(tail_bytes);
     bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
               hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
               hdr.kind == kDiskKindSnap &&
@@ -712,9 +864,9 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
               hdr.hash_lo == key.hash.lo && hdr.hash_hi == key.hash.hi &&
               hdr.n_snap == key.n_snap && hdr.tail_pages == expected_tail_pages &&
               hdr.payload_bytes == expected_bytes &&
-              read_all_fd(fd, out.swa_ring.data(), swa_total);
+              read_all_fd(fd, pay->swa_ring.data(), swa_total);
     if (ok && tail_bytes > 0) {
-        ok = read_all_fd(fd, out.tail_global.data(), tail_bytes);
+        ok = read_all_fd(fd, pay->tail_global.data(), tail_bytes);
     }
     close(fd);
 
@@ -723,34 +875,141 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
         disk_snap_lru_.erase(it->second.lru_it);
         disk_used_bytes_ = (disk_used_bytes_ >= expected_bytes) ? (disk_used_bytes_ - expected_bytes) : 0;
         disk_snapshots_.erase(it);
+        disk_manifest_dirty_ = true;
         return false;
     }
 
-    utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+    out.key = key;
+    out.tail_pages = expected_tail_pages;
+    out.bytes = expected_bytes;
+    out.payload = std::move(pay);
+
+    it->second.last_used = ++disk_lru_clock_;
     disk_snap_lru_.splice(disk_snap_lru_.begin(), disk_snap_lru_, it->second.lru_it);
+    disk_manifest_dirty_ = true;
     return true;
 }
 
 void PrefixCache::flush_to_disk() {
     if (!disk_enabled()) return;
-    for (auto rit = block_lru_.rbegin(); rit != block_lru_.rend(); ++rit) {
-        if (disk_blocks_.count(*rit)) continue;
-        auto bit = blocks_.find(*rit);
-        if (bit != blocks_.end()) {
-            (void)persist_block(bit->second);
+    struct RamItem {
+        uint64_t ts = 0;
+        bool is_snap = false;
+        Hash128 bhash{};
+        std::shared_ptr<const RawBuffer> bdata;
+        size_t bytes = 0;
+        SnapKey skey{};
+        int tail_pages = 0;
+        std::shared_ptr<const SwaSnapPayload> spay;
+    };
+    std::lock_guard<std::mutex> dlk(disk_io_mu_);
+    std::vector<RamItem> items;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        items.reserve(blocks_.size() + snapshots_.size());
+        for (const auto& [h, blk] : blocks_) {
+            items.push_back(RamItem{blk.last_used, false, h, blk.data, blk.bytes, {}, 0, nullptr});
+        }
+        for (const auto& [k, sn] : snapshots_) {
+            items.push_back(RamItem{sn.last_used, true, {}, nullptr, sn.bytes, k, sn.tail_pages, sn.payload});
         }
     }
-    for (auto rit = snap_lru_.rbegin(); rit != snap_lru_.rend(); ++rit) {
-        if (disk_snapshots_.count(*rit)) continue;
-        auto sit = snapshots_.find(*rit);
-        if (sit != snapshots_.end()) {
-            (void)persist_snapshot(sit->second);
+    std::sort(items.begin(), items.end(), [](const RamItem& a, const RamItem& b) {
+        if (a.ts != b.ts) return a.ts < b.ts;
+        return a.is_snap && !b.is_snap;
+    });
+
+    for (const auto& item : items) {
+        if (item.bytes == 0 || item.bytes > disk_max_bytes_) continue;
+        if (!item.is_snap) {
+            bool already = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto dit = disk_blocks_.find(item.bhash);
+                if (dit != disk_blocks_.end()) {
+                    dit->second.last_used = ++disk_lru_clock_;
+                    disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
+                    disk_manifest_dirty_ = true;
+                    already = true;
+                }
+            }
+            if (already || !item.bdata) continue;
+            std::string final_path;
+            if (!write_block_file(item.bhash, *item.bdata, final_path)) continue;
+            std::vector<std::string> to_unlink;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto dit = disk_blocks_.find(item.bhash);
+                if (dit != disk_blocks_.end()) {
+                    dit->second.last_used = ++disk_lru_clock_;
+                    disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
+                    disk_manifest_dirty_ = true;
+                } else {
+                    evict_disk_until_fit(item.bytes, &to_unlink);
+                    if (disk_used_bytes_ + item.bytes <= disk_max_bytes_) {
+                        const uint64_t ts = ++disk_lru_clock_;
+                        disk_block_lru_.push_front(item.bhash);
+                        disk_blocks_.emplace(item.bhash, DiskBlockEntry{final_path, item.bytes, ts, disk_block_lru_.begin()});
+                        disk_used_bytes_ += item.bytes;
+                        ++disk_writes_;
+                        disk_manifest_dirty_ = true;
+                    } else {
+                        to_unlink.push_back(final_path);
+                    }
+                }
+            }
+            for (const auto& p : to_unlink) unlink(p.c_str());
+        } else {
+            bool already = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto dsit = disk_snapshots_.find(item.skey);
+                if (dsit != disk_snapshots_.end()) {
+                    dsit->second.last_used = ++disk_lru_clock_;
+                    disk_snap_lru_.splice(disk_snap_lru_.begin(), disk_snap_lru_, dsit->second.lru_it);
+                    disk_manifest_dirty_ = true;
+                    already = true;
+                }
+            }
+            if (already || !item.spay) continue;
+            std::string final_path;
+            if (!write_snapshot_file(item.skey, item.tail_pages, *item.spay, final_path)) continue;
+            std::vector<std::string> to_unlink;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto dsit = disk_snapshots_.find(item.skey);
+                if (dsit != disk_snapshots_.end()) {
+                    dsit->second.last_used = ++disk_lru_clock_;
+                    disk_snap_lru_.splice(disk_snap_lru_.begin(), disk_snap_lru_, dsit->second.lru_it);
+                    disk_manifest_dirty_ = true;
+                } else {
+                    evict_disk_until_fit(item.bytes, &to_unlink);
+                    if (disk_used_bytes_ + item.bytes <= disk_max_bytes_) {
+                        const uint64_t ts = ++disk_lru_clock_;
+                        disk_snap_lru_.push_front(item.skey);
+                        disk_snapshots_.emplace(item.skey, DiskSnapEntry{final_path, item.bytes, item.tail_pages, ts, disk_snap_lru_.begin()});
+                        disk_used_bytes_ += item.bytes;
+                        ++disk_writes_;
+                        disk_manifest_dirty_ = true;
+                    } else {
+                        to_unlink.push_back(final_path);
+                    }
+                }
+            }
+            for (const auto& p : to_unlink) unlink(p.c_str());
         }
     }
-    publish_stats();
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        publish_stats();
+    }
+    flush_manifest_locked();
 }
 
 void PrefixCache::clear() {
+    std::lock_guard<std::mutex> dlk(disk_io_mu_);
+    std::lock_guard<std::mutex> lk(mu_);
     blocks_.clear();
     block_lru_.clear();
     snapshots_.clear();
@@ -766,11 +1025,13 @@ void PrefixCache::clear() {
             (void)k;
             unlink(ent.path.c_str());
         }
+        unlink(manifest_file_path(disk_dir_).c_str());
         disk_blocks_.clear();
         disk_block_lru_.clear();
         disk_snapshots_.clear();
         disk_snap_lru_.clear();
         disk_used_bytes_ = 0;
+        disk_manifest_dirty_ = false;
     }
     publish_stats();
 }
@@ -793,51 +1054,58 @@ PrefixCacheStats PrefixCache::stats() const {
     };
 }
 
-void PrefixCache::evict_until_fit(size_t extra_bytes) {
+void PrefixCache::evict_until_fit(
+    size_t extra_bytes,
+    uint64_t protect_after_ts,
+    std::vector<GlobalBlock>* evicted_protected
+) {
     if (extra_bytes > max_bytes_) return;
     while (used_bytes_ + extra_bytes > max_bytes_) {
-        if (!snap_lru_.empty() && (snap_lru_.size() > 1 || block_lru_.empty())) {
+        const bool has_snap = !snap_lru_.empty();
+        const bool has_blk = !block_lru_.empty();
+        if (!has_snap && !has_blk) break;
+        bool evict_snap = false;
+        if (has_snap && has_blk) {
+            const auto sit = snapshots_.find(snap_lru_.back());
+            const auto bit = blocks_.find(block_lru_.back());
+            const uint64_t s_ts = (sit != snapshots_.end()) ? sit->second.last_used : 0;
+            const uint64_t b_ts = (bit != blocks_.end()) ? bit->second.last_used : 0;
+            evict_snap = (s_ts <= b_ts);
+        } else {
+            evict_snap = has_snap;
+        }
+        if (evict_snap) {
             SnapKey k = snap_lru_.back();
             snap_lru_.pop_back();
             auto it = snapshots_.find(k);
             if (it != snapshots_.end()) {
-                if (disk_enabled() && !disk_snapshots_.count(k)) {
-                    (void)persist_snapshot(it->second);
-                }
                 used_bytes_ -= it->second.bytes;
                 snapshots_.erase(it);
                 ++evictions_;
             }
-        } else if (!block_lru_.empty()) {
+        } else {
             Hash128 h = block_lru_.back();
             block_lru_.pop_back();
             auto it = blocks_.find(h);
             if (it != blocks_.end()) {
-                if (disk_enabled() && !disk_blocks_.count(h)) {
-                    (void)persist_block(it->second);
-                }
                 used_bytes_ -= it->second.bytes;
+                if (evicted_protected && protect_after_ts > 0 && it->second.last_used > protect_after_ts) {
+                    evicted_protected->push_back(std::move(it->second));
+                }
                 blocks_.erase(it);
                 ++evictions_;
             }
-        } else {
-            break;
         }
     }
     publish_stats();
 }
 
-PrefixRestoreResult PrefixCache::restore_best_prefix(
-    MuseGlimmerEngine& engine,
+PrefixCache::PrefixMatch PrefixCache::find_best_prefix(
     const std::vector<int32_t>& tokens,
     const std::vector<ImageSpan>& image_spans
-) {
-    PrefixRestoreResult res;
-    if (tokens.size() < 2) {
-        ++misses_;
-        publish_stats();
-        return res;
-    }
+) const {
+    PrefixMatch out;
+    if (tokens.size() < 2) return out;
     const int max_restore = static_cast<int>(tokens.size()) - 1;
 
     std::vector<int> snap_lens;
@@ -854,12 +1122,13 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
             snap_lens.push_back(sk.n_snap);
         }
     }
+    if (snap_lens.empty()) return out;
+
     std::sort(snap_lens.begin(), snap_lens.end());
     snap_lens.erase(std::unique(snap_lens.begin(), snap_lens.end()), snap_lens.end());
     std::vector<Hash128> snap_hashes(snap_lens.size());
 
-    std::vector<Hash128> bhashes;
-    bhashes.reserve(max_restore / kBlockTokens);
+    out.bhashes.reserve(max_restore / kBlockTokens);
     {
         Hash128 h{0x243f6a8885a308d3ull, 0x13198a2e03707344ull};
         size_t span_idx = 0;
@@ -879,7 +1148,7 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
             }
             const int len = i + 1;
             if (len % kBlockTokens == 0) {
-                bhashes.push_back(h);
+                out.bhashes.push_back(h);
             }
             if (next_snap < snap_lens.size() && len == snap_lens[next_snap]) {
                 snap_hashes[next_snap] = h;
@@ -889,26 +1158,23 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
     }
 
     int b_hit = 0;
-    while (b_hit < static_cast<int>(bhashes.size()) &&
-           (blocks_.count(bhashes[b_hit]) != 0 || disk_blocks_.count(bhashes[b_hit]) != 0)) {
+    while (b_hit < static_cast<int>(out.bhashes.size()) &&
+           (blocks_.count(out.bhashes[b_hit]) != 0 || disk_blocks_.count(out.bhashes[b_hit]) != 0)) {
         ++b_hit;
     }
 
-    bool found_snap = false;
-    bool snap_in_ram = false;
-    SnapKey best_key{};
     auto try_snap_key = [&](const SnapKey& sk, bool in_ram) {
         if (sk.n_snap <= 0 || sk.n_snap > max_restore) return;
         if (sk.n_snap / kBlockTokens > b_hit) return;
-        if (found_snap && sk.n_snap < best_key.n_snap) return;
-        if (found_snap && sk.n_snap == best_key.n_snap && (snap_in_ram || !in_ram)) return;
+        if (out.found && sk.n_snap < out.best_key.n_snap) return;
+        if (out.found && sk.n_snap == out.best_key.n_snap && (out.snap_in_ram || !in_ram)) return;
         auto lit = std::lower_bound(snap_lens.begin(), snap_lens.end(), sk.n_snap);
         if (lit != snap_lens.end() && *lit == sk.n_snap) {
             const size_t idx = static_cast<size_t>(lit - snap_lens.begin());
             if (snap_hashes[idx] == sk.hash) {
-                found_snap = true;
-                snap_in_ram = in_ram;
-                best_key = sk;
+                out.found = true;
+                out.snap_in_ram = in_ram;
+                out.best_key = sk;
             }
         }
     };
@@ -921,296 +1187,380 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
         (void)sn;
         try_snap_key(sk, false);
     }
+    return out;
+}
 
-    if (!found_snap) {
-        ++misses_;
-        publish_stats();
-        return res;
-    }
+int PrefixCache::peek_best_prefix_len(
+    const std::vector<int32_t>& tokens,
+    const std::vector<ImageSpan>& image_spans
+) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    PrefixMatch m = find_best_prefix(tokens, image_spans);
+    return m.found ? m.best_key.n_snap : 0;
+}
 
-    const int restore_blocks = best_key.n_snap / kBlockTokens;
-    const int restore_len = best_key.n_snap;
-    auto t0 = std::chrono::high_resolution_clock::now();
-
-    ensure_copy_pool();
-    struct PoolBusyGuard {
-        CopyPool* pool;
-        explicit PoolBusyGuard(CopyPool* p) : pool(p) { if (pool) pool->set_busy(true); }
-        ~PoolBusyGuard() { if (pool) pool->set_busy(false); }
-    } pool_guard(copy_pool_.get());
-
-    std::vector<GlobalBlock> temp_blocks;
-    temp_blocks.reserve(restore_blocks);
-    std::vector<int> block_temp_idx(restore_blocks, -1);
-    bool used_disk = false;
-
-    std::vector<int> missing_disk_b;
-    missing_disk_b.reserve(restore_blocks);
-    for (int b = restore_blocks - 1; b >= 0; --b) {
-        if (blocks_.count(bhashes[b]) == 0) {
-            missing_disk_b.push_back(b);
+PrefixRestoreResult PrefixCache::restore_best_prefix(
+    MuseGlimmerEngine& engine,
+    const std::vector<int32_t>& tokens,
+    const std::vector<ImageSpan>& image_spans
+) {
+    PrefixRestoreResult res;
+    bool flush_manifest_after = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        PrefixMatch match = find_best_prefix(tokens, image_spans);
+        if (!match.found) {
+            ++misses_;
+            publish_stats();
+            return res;
         }
-    }
-    if (!missing_disk_b.empty()) {
-        used_disk = true;
-        const size_t n_miss = missing_disk_b.size();
-        temp_blocks.resize(n_miss);
-        std::vector<uint8_t> ok_flags(n_miss, 0);
-        std::vector<std::string> miss_paths(n_miss);
-        std::vector<size_t> miss_bytes(n_miss, 0);
-        for (size_t i = 0; i < n_miss; ++i) {
-            const int b = missing_disk_b[i];
-            auto dit = disk_blocks_.find(bhashes[b]);
-            if (dit == disk_blocks_.end()) {
+
+        const bool snap_in_ram = match.snap_in_ram;
+        const SnapKey best_key = match.best_key;
+        const std::vector<Hash128>& bhashes = match.bhashes;
+        const int restore_blocks = best_key.n_snap / kBlockTokens;
+        const int restore_len = best_key.n_snap;
+        auto t0 = std::chrono::high_resolution_clock::now();
+
+        ensure_copy_pool();
+        struct PoolBusyGuard {
+            CopyPool* pool;
+            explicit PoolBusyGuard(CopyPool* p) : pool(p) { if (pool) pool->set_busy(true); }
+            ~PoolBusyGuard() { if (pool) pool->set_busy(false); }
+        } pool_guard(copy_pool_.get());
+
+        std::vector<GlobalBlock> temp_blocks;
+        temp_blocks.reserve(restore_blocks);
+        std::vector<int> block_temp_idx(restore_blocks, -1);
+        bool used_disk = false;
+
+        std::vector<int> missing_disk_b;
+        missing_disk_b.reserve(restore_blocks);
+        for (int b = restore_blocks - 1; b >= 0; --b) {
+            if (blocks_.count(bhashes[b]) == 0) {
+                missing_disk_b.push_back(b);
+            }
+        }
+        if (!missing_disk_b.empty()) {
+            used_disk = true;
+            const size_t n_miss = missing_disk_b.size();
+            temp_blocks.resize(n_miss);
+            std::vector<uint8_t> ok_flags(n_miss, 0);
+            std::vector<std::string> miss_paths(n_miss);
+            std::vector<size_t> miss_bytes(n_miss, 0);
+            for (size_t i = 0; i < n_miss; ++i) {
+                const int b = missing_disk_b[i];
+                auto dit = disk_blocks_.find(bhashes[b]);
+                if (dit == disk_blocks_.end()) {
+                    ++misses_;
+                    publish_stats();
+                    return res;
+                }
+                miss_paths[i] = dit->second.path;
+                miss_bytes[i] = dit->second.bytes;
+            }
+            auto read_one = [&](size_t i) {
+                try {
+                    const int b = missing_disk_b[i];
+                    const Hash128 h = bhashes[b];
+                    const size_t expected_bytes = miss_bytes[i];
+                    int fd = open(miss_paths[i].c_str(), O_RDONLY);
+                    if (fd < 0) return;
+                    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED | POSIX_FADV_SEQUENTIAL);
+                    DiskFileHeader hdr{};
+                    auto buf = std::make_shared<RawBuffer>();
+                    buf->allocate(expected_bytes);
+                    const bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
+                                    hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
+                                    hdr.kind == kDiskKindBlock &&
+                                    (model_fingerprint_ == 0 || hdr.fingerprint == model_fingerprint_) &&
+                                    hdr.hash_lo == h.lo && hdr.hash_hi == h.hi &&
+                                    hdr.payload_bytes == expected_bytes &&
+                                    read_all_fd(fd, buf->data(), expected_bytes);
+                    close(fd);
+                    if (ok) {
+                        temp_blocks[i].hash = h;
+                        temp_blocks[i].bytes = expected_bytes;
+                        temp_blocks[i].data = std::move(buf);
+                        ok_flags[i] = 1;
+                    }
+                } catch (...) {
+                    ok_flags[i] = 0;
+                }
+            };
+            if (n_miss < 4) {
+                for (size_t i = 0; i < n_miss; ++i) read_one(i);
+            } else {
+                copy_pool_->run([&](int w) {
+                    for (size_t i = static_cast<size_t>(w); i < n_miss; i += 4) read_one(i);
+                });
+            }
+            bool all_ok = true;
+            for (size_t i = 0; i < n_miss; ++i) {
+                const int b = missing_disk_b[i];
+                auto dit = disk_blocks_.find(bhashes[b]);
+                if (ok_flags[i]) {
+                    block_temp_idx[b] = static_cast<int>(i);
+                } else {
+                    all_ok = false;
+                    if (dit != disk_blocks_.end()) {
+                        unlink(dit->second.path.c_str());
+                        disk_used_bytes_ = (disk_used_bytes_ >= dit->second.bytes) ? (disk_used_bytes_ - dit->second.bytes) : 0;
+                        disk_block_lru_.erase(dit->second.lru_it);
+                        disk_blocks_.erase(dit);
+                        disk_manifest_dirty_ = true;
+                    }
+                }
+            }
+            if (!all_ok) {
                 ++misses_;
                 publish_stats();
-                return res;
+                flush_manifest_after = true;
+                goto restore_done_unlock;
             }
-            miss_paths[i] = dit->second.path;
-            miss_bytes[i] = dit->second.bytes;
         }
-        auto read_one = [&](size_t i) {
-            try {
-                const int b = missing_disk_b[i];
-                const Hash128 h = bhashes[b];
-                const size_t expected_bytes = miss_bytes[i];
-                int fd = open(miss_paths[i].c_str(), O_RDONLY);
-                if (fd < 0) return;
-                (void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED | POSIX_FADV_SEQUENTIAL);
-                DiskFileHeader hdr{};
-                temp_blocks[i].hash = h;
-                temp_blocks[i].bytes = expected_bytes;
-                temp_blocks[i].data.allocate(expected_bytes);
-                const bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
-                                hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
-                                hdr.kind == kDiskKindBlock &&
-                                (model_fingerprint_ == 0 || hdr.fingerprint == model_fingerprint_) &&
-                                hdr.hash_lo == h.lo && hdr.hash_hi == h.hi &&
-                                hdr.payload_bytes == expected_bytes &&
-                                read_all_fd(fd, temp_blocks[i].data.data(), expected_bytes);
-                close(fd);
-                if (ok) {
-                    utimensat(AT_FDCWD, miss_paths[i].c_str(), nullptr, 0);
-                    ok_flags[i] = 1;
-                }
-            } catch (...) {
-                ok_flags[i] = 0;
-            }
-        };
-        if (n_miss < 4) {
-            for (size_t i = 0; i < n_miss; ++i) read_one(i);
-        } else {
-            copy_pool_->run([&](int w) {
-                for (size_t i = static_cast<size_t>(w); i < n_miss; i += 4) read_one(i);
-            });
-        }
-        bool all_ok = true;
-        for (size_t i = 0; i < n_miss; ++i) {
-            const int b = missing_disk_b[i];
-            auto dit = disk_blocks_.find(bhashes[b]);
-            if (ok_flags[i]) {
-                block_temp_idx[b] = static_cast<int>(i);
-                if (dit != disk_blocks_.end()) {
-                    disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
-                }
+
+        {
+            SwaSnapshot temp_snap;
+            const SwaSnapshot* best_snap = nullptr;
+            if (snap_in_ram) {
+                auto sit = snapshots_.find(best_key);
+                best_snap = &sit->second;
             } else {
-                all_ok = false;
-                if (dit != disk_blocks_.end()) {
-                    unlink(dit->second.path.c_str());
-                    disk_used_bytes_ = (disk_used_bytes_ >= dit->second.bytes) ? (disk_used_bytes_ - dit->second.bytes) : 0;
-                    disk_block_lru_.erase(dit->second.lru_it);
-                    disk_blocks_.erase(dit);
+                if (!load_snapshot_from_disk(best_key, temp_snap)) {
+                    ++misses_;
+                    publish_stats();
+                    flush_manifest_after = disk_manifest_dirty_;
+                    goto restore_done_unlock;
                 }
+                best_snap = &temp_snap;
+                used_disk = true;
             }
-        }
-        if (!all_ok) {
-            ++misses_;
-            publish_stats();
-            return res;
-        }
-    }
 
-    SwaSnapshot temp_snap;
-    const SwaSnapshot* best_snap = nullptr;
-    if (snap_in_ram) {
-        auto sit = snapshots_.find(best_key);
-        best_snap = &sit->second;
-    } else {
-        if (!load_snapshot_from_disk(best_key, temp_snap)) {
-            ++misses_;
-            publish_stats();
-            return res;
-        }
-        best_snap = &temp_snap;
-        used_disk = true;
-    }
+            res.used_swa_snapshot = true;
+            res.from_disk = used_disk;
 
-    res.used_swa_snapshot = true;
-    res.from_disk = used_disk;
+            ensure_dma_buffers();
+            cudaStream_t stream = engine.stream();
+            const kv::KvCacheView& kv = engine.kv_view();
 
-    ensure_dma_buffers();
-    cudaStream_t stream = engine.stream();
-    const kv::KvCacheView& kv = engine.kv_view();
+            int slot = 0;
+            bool slot_busy[2] = {false, false};
+            auto wait_slot = [&](int s) {
+                if (slot_busy[s]) {
+                    CUDA_CHECK(cudaEventSynchronize(dma_ev_[s]));
+                    slot_busy[s] = false;
+                }
+            };
 
-    int slot = 0;
-    bool slot_busy[2] = {false, false};
-    auto wait_slot = [&](int s) {
-        if (slot_busy[s]) {
-            CUDA_CHECK(cudaEventSynchronize(dma_ev_[s]));
-            slot_busy[s] = false;
-        }
-    };
-
-    if (restore_blocks > 0) {
-        std::vector<const GlobalBlock*> bptrs(restore_blocks);
-        for (int b = restore_blocks - 1; b >= 0; --b) {
-            if (block_temp_idx[b] >= 0) {
-                bptrs[b] = &temp_blocks[block_temp_idx[b]];
-            } else {
-                auto it = blocks_.find(bhashes[b]);
-                bptrs[b] = &it->second;
-                block_lru_.splice(block_lru_.begin(), block_lru_, it->second.lru_it);
-            }
-        }
-
-        for (int arr = 0; arr < 4; ++arr) {
-            const size_t sb = arr_block_slice_bytes(arr);
-            const int max_b_per_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
-            for (int b0 = 0; b0 < restore_blocks; b0 += max_b_per_chunk) {
-                const int b_cnt = std::min(max_b_per_chunk, restore_blocks - b0);
-                const size_t xfer_b = static_cast<size_t>(b_cnt) * sb;
-                for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                    wait_slot(slot);
-                    const size_t src_off = arr_offset_in_block(arr, g);
-                    uint8_t* dst_stage = dma_buf_[slot];
-                    if (b_cnt >= 8 && sb >= 65536) {
-                        copy_pool_->run([&](int w) {
-                            const int bi0 = (b_cnt * w) / 4;
-                            const int bi1 = (b_cnt * (w + 1)) / 4;
-                            for (int bi = bi0; bi < bi1; ++bi) {
-                                std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
-                                            bptrs[b0 + bi]->data.data() + src_off, sb);
-                            }
-                        });
+            if (restore_blocks > 0) {
+                std::vector<const GlobalBlock*> bptrs(restore_blocks);
+                for (int b = restore_blocks - 1; b >= 0; --b) {
+                    if (block_temp_idx[b] >= 0) {
+                        bptrs[b] = &temp_blocks[block_temp_idx[b]];
                     } else {
-                        for (int bi = 0; bi < b_cnt; ++bi) {
-                            std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
-                                        bptrs[b0 + bi]->data.data() + src_off, sb);
+                        auto it = blocks_.find(bhashes[b]);
+                        bptrs[b] = &it->second;
+                        it->second.last_used = ++ram_lru_clock_;
+                        block_lru_.splice(block_lru_.begin(), block_lru_, it->second.lru_it);
+                    }
+                }
+
+                for (int arr = 0; arr < 4; ++arr) {
+                    const size_t sb = arr_block_slice_bytes(arr);
+                    const int max_b_per_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
+                    for (int b0 = 0; b0 < restore_blocks; b0 += max_b_per_chunk) {
+                        const int b_cnt = std::min(max_b_per_chunk, restore_blocks - b0);
+                        const size_t xfer_b = static_cast<size_t>(b_cnt) * sb;
+                        for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
+                            wait_slot(slot);
+                            const size_t src_off = arr_offset_in_block(arr, g);
+                            uint8_t* dst_stage = dma_buf_[slot];
+                            if (b_cnt >= 8 && sb >= 65536) {
+                                copy_pool_->run([&](int w) {
+                                    const int bi0 = (b_cnt * w) / 4;
+                                    const int bi1 = (b_cnt * (w + 1)) / 4;
+                                    for (int bi = bi0; bi < bi1; ++bi) {
+                                        std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
+                                                    bptrs[b0 + bi]->data->data() + src_off, sb);
+                                    }
+                                });
+                            } else {
+                                for (int bi = 0; bi < b_cnt; ++bi) {
+                                    std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
+                                                bptrs[b0 + bi]->data->data() + src_off, sb);
+                                }
+                            }
+                            uint8_t* d_dst = global_dev_ptr(kv, arr, g, b0 * kPagesPerBlock);
+                            CUDA_CHECK(cudaMemcpyAsync(d_dst, dst_stage, xfer_b, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                            slot_busy[slot] = true;
+                            slot ^= 1;
                         }
                     }
-                    uint8_t* d_dst = global_dev_ptr(kv, arr, g, b0 * kPagesPerBlock);
-                    CUDA_CHECK(cudaMemcpyAsync(d_dst, dst_stage, xfer_b, cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                    slot_busy[slot] = true;
-                    slot ^= 1;
                 }
             }
-        }
-    }
 
-    if (snap_in_ram) {
-        auto sit = snapshots_.find(best_key);
-        snap_lru_.splice(snap_lru_.begin(), snap_lru_, sit->second.lru_it);
-    }
-
-    const size_t swa_total = kv::swa_pool_bytes();
-    uint8_t* d_swa = static_cast<uint8_t*>(engine.kv_swa_pool_ptr());
-    for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
-        const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
-        wait_slot(slot);
-        std::memcpy(dma_buf_[slot], best_snap->swa_ring.data() + off, chunk);
-        CUDA_CHECK(cudaMemcpyAsync(d_swa + off, dma_buf_[slot], chunk, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-        slot_busy[slot] = true;
-        slot ^= 1;
-    }
-
-    if (best_snap->tail_pages > 0) {
-        const int tp = best_snap->tail_pages;
-        const int start_page = restore_blocks * kPagesPerBlock;
-        wait_slot(slot);
-        size_t stage_off = 0;
-        for (int arr = 0; arr < 4; ++arr) {
-            const size_t sb = static_cast<size_t>(tp) * arr_page_bytes(arr);
-            for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                const size_t src_off = arr_offset_in_tail(arr, g, tp);
-                std::memcpy(dma_buf_[slot] + stage_off, best_snap->tail_global.data() + src_off, sb);
-                uint8_t* d_dst = global_dev_ptr(kv, arr, g, start_page);
-                CUDA_CHECK(cudaMemcpyAsync(d_dst, dma_buf_[slot] + stage_off, sb, cudaMemcpyHostToDevice, stream));
-                stage_off += sb;
+            const size_t swa_total = kv::swa_pool_bytes();
+            uint8_t* d_swa = static_cast<uint8_t*>(engine.kv_swa_pool_ptr());
+            for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
+                const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
+                wait_slot(slot);
+                std::memcpy(dma_buf_[slot], best_snap->payload->swa_ring.data() + off, chunk);
+                CUDA_CHECK(cudaMemcpyAsync(d_swa + off, dma_buf_[slot], chunk, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                slot_busy[slot] = true;
+                slot ^= 1;
             }
+
+            if (best_snap->tail_pages > 0) {
+                const int tp = best_snap->tail_pages;
+                const int start_page = restore_blocks * kPagesPerBlock;
+                wait_slot(slot);
+                size_t stage_off = 0;
+                for (int arr = 0; arr < 4; ++arr) {
+                    const size_t sb = static_cast<size_t>(tp) * arr_page_bytes(arr);
+                    for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
+                        const size_t src_off = arr_offset_in_tail(arr, g, tp);
+                        std::memcpy(dma_buf_[slot] + stage_off, best_snap->payload->tail_global.data() + src_off, sb);
+                        uint8_t* d_dst = global_dev_ptr(kv, arr, g, start_page);
+                        CUDA_CHECK(cudaMemcpyAsync(d_dst, dma_buf_[slot] + stage_off, sb, cudaMemcpyHostToDevice, stream));
+                        stage_off += sb;
+                    }
+                }
+                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                slot_busy[slot] = true;
+                slot ^= 1;
+            }
+
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            engine.set_committed_len(restore_len);
+
+            if (snap_in_ram) {
+                auto sit = snapshots_.find(best_key);
+                if (sit != snapshots_.end()) {
+                    sit->second.last_used = ++ram_lru_clock_;
+                    snap_lru_.splice(snap_lru_.begin(), snap_lru_, sit->second.lru_it);
+                }
+            }
+            for (int b = restore_blocks - 1; b >= 0; --b) {
+                if (block_temp_idx[b] < 0) continue;
+                auto& blk = temp_blocks[block_temp_idx[b]];
+                if (blocks_.count(blk.hash) || blk.bytes > max_bytes_) continue;
+                evict_until_fit(blk.bytes);
+                if (used_bytes_ + blk.bytes <= max_bytes_) {
+                    block_lru_.push_front(blk.hash);
+                    blk.lru_it = block_lru_.begin();
+                    blk.last_used = ++ram_lru_clock_;
+                    used_bytes_ += blk.bytes;
+                    blocks_.emplace(blk.hash, std::move(blk));
+                }
+            }
+            if (!snap_in_ram && !snapshots_.count(temp_snap.key) && temp_snap.bytes <= max_bytes_) {
+                evict_until_fit(temp_snap.bytes);
+                if (used_bytes_ + temp_snap.bytes <= max_bytes_) {
+                    snap_lru_.push_front(temp_snap.key);
+                    temp_snap.lru_it = snap_lru_.begin();
+                    temp_snap.last_used = ++ram_lru_clock_;
+                    used_bytes_ += temp_snap.bytes;
+                    snapshots_.emplace(temp_snap.key, std::move(temp_snap));
+                }
+            }
+
+            {
+                auto sit = snapshots_.find(best_key);
+                if (sit != snapshots_.end()) {
+                    sit->second.last_used = ++ram_lru_clock_;
+                    snap_lru_.splice(snap_lru_.begin(), snap_lru_, sit->second.lru_it);
+                }
+                for (int b = restore_blocks - 1; b >= 0; --b) {
+                    auto bit = blocks_.find(bhashes[b]);
+                    if (bit != blocks_.end()) {
+                        bit->second.last_used = ++ram_lru_clock_;
+                        block_lru_.splice(block_lru_.begin(), block_lru_, bit->second.lru_it);
+                    }
+                }
+            }
+            if (disk_enabled()) {
+                auto dsit = disk_snapshots_.find(best_key);
+                if (dsit != disk_snapshots_.end()) {
+                    dsit->second.last_used = ++disk_lru_clock_;
+                    disk_snap_lru_.splice(disk_snap_lru_.begin(), disk_snap_lru_, dsit->second.lru_it);
+                    disk_manifest_dirty_ = true;
+                }
+                for (int b = restore_blocks - 1; b >= 0; --b) {
+                    auto dit = disk_blocks_.find(bhashes[b]);
+                    if (dit != disk_blocks_.end()) {
+                        dit->second.last_used = ++disk_lru_clock_;
+                        disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
+                        disk_manifest_dirty_ = true;
+                    }
+                }
+                if (used_disk) {
+                    flush_manifest_after = true;
+                }
+            }
+
+            auto t1 = std::chrono::high_resolution_clock::now();
+            res.restored_len = restore_len;
+            res.restored_blocks = restore_blocks;
+            res.restore_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ++hits_;
+            if (used_disk) ++disk_hits_;
+            publish_stats();
         }
-        CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-        slot_busy[slot] = true;
-        slot ^= 1;
+    restore_done_unlock:;
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    engine.set_committed_len(restore_len);
-
-    for (int b = restore_blocks - 1; b >= 0; --b) {
-        if (block_temp_idx[b] < 0) continue;
-        auto& blk = temp_blocks[block_temp_idx[b]];
-        if (blocks_.count(blk.hash) || blk.bytes > max_bytes_) continue;
-        evict_until_fit(blk.bytes);
-        if (used_bytes_ + blk.bytes <= max_bytes_) {
-            block_lru_.push_front(blk.hash);
-            blk.lru_it = block_lru_.begin();
-            used_bytes_ += blk.bytes;
-            blocks_.emplace(blk.hash, std::move(blk));
+    if (flush_manifest_after && disk_enabled()) {
+        std::unique_lock<std::mutex> dlk(disk_io_mu_, std::try_to_lock);
+        if (dlk.owns_lock()) {
+            flush_manifest_locked();
         }
     }
-    if (!snap_in_ram && !snapshots_.count(temp_snap.key) && temp_snap.bytes <= max_bytes_) {
-        evict_until_fit(temp_snap.bytes);
-        if (used_bytes_ + temp_snap.bytes <= max_bytes_) {
-            snap_lru_.push_front(temp_snap.key);
-            temp_snap.lru_it = snap_lru_.begin();
-            used_bytes_ += temp_snap.bytes;
-            snapshots_.emplace(temp_snap.key, std::move(temp_snap));
-        }
-    }
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    res.restored_len = restore_len;
-    res.restored_blocks = restore_blocks;
-    res.restore_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    ++hits_;
-    if (used_disk) ++disk_hits_;
-    publish_stats();
     return res;
 }
 
-double PrefixCache::save_state(
+double PrefixCache::stage_save_state(
     MuseGlimmerEngine& engine,
     const std::vector<int32_t>& tokens,
     const std::vector<ImageSpan>& image_spans,
     bool save_swa_snapshot,
-    bool persist_swa_to_disk
+    bool persist_swa_to_disk,
+    bool persist_blocks_to_disk,
+    DiskPersistTask* out_task
 ) {
+    if (out_task) out_task->impl.reset();
     const int n_snap = engine.committed_len();
     if (n_snap <= 0 || n_snap > static_cast<int>(tokens.size())) {
         return 0.0;
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t ram_ts_start = ram_lru_clock_;
+
     Hash128 snap_hash{};
     auto bhashes = compute_prefix_hashes(tokens, image_spans, n_snap, &snap_hash);
     const int full_blocks = n_snap / kBlockTokens;
+    const size_t blk_bytes = global_block_bytes();
+    const bool can_ram_blk = (blk_bytes <= max_bytes_);
 
     std::vector<int> missing;
     missing.reserve(full_blocks);
     for (int b = 0; b < full_blocks; ++b) {
-        if (blocks_.find(bhashes[b]) == blocks_.end()) {
+        if (blocks_.find(bhashes[b]) != blocks_.end()) continue;
+        if (can_ram_blk) {
+            missing.push_back(b);
+        } else if (persist_blocks_to_disk && disk_enabled() && !disk_blocks_.count(bhashes[b])) {
             missing.push_back(b);
         }
     }
     for (int b = full_blocks - 1; b >= 0; --b) {
         auto it = blocks_.find(bhashes[b]);
         if (it == blocks_.end()) continue;
+        it->second.last_used = ++ram_lru_clock_;
         block_lru_.splice(block_lru_.begin(), block_lru_, it->second.lru_it);
-        if (disk_enabled() && !disk_blocks_.count(bhashes[b])) {
-            (void)persist_block(it->second);
-        }
     }
 
     const SnapKey skey{n_snap, snap_hash};
@@ -1219,193 +1569,364 @@ double PrefixCache::save_state(
     const bool need_disk_snap = persist_swa_to_disk && disk_enabled() &&
                                 (disk_snapshots_.find(skey) == disk_snapshots_.end());
 
-    if (missing.empty() && !need_snap && !(have_ram_snap && need_disk_snap)) {
-        publish_stats();
-        return 0.0;
-    }
+    std::vector<GlobalBlock> unstored_blks;
+    std::unique_ptr<SwaSnapshot> unstored_snap;
 
-    if (missing.empty() && !need_snap && have_ram_snap && need_disk_snap) {
-        auto sit = snapshots_.find(skey);
-        if (sit != snapshots_.end()) {
-            (void)persist_snapshot(sit->second);
-        }
-        publish_stats();
-        auto t1 = std::chrono::high_resolution_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count();
-    }
+    if (!missing.empty() || need_snap) {
+        ensure_dma_buffers();
+        cudaStream_t stream = engine.stream();
+        const kv::KvCacheView& kv = engine.kv_view();
 
-    ensure_dma_buffers();
-    cudaStream_t stream = engine.stream();
-    const kv::KvCacheView& kv = engine.kv_view();
+        struct PendingD2H {
+            bool active = false;
+            enum class Kind { Blocks, Contig } kind = Kind::Contig;
+            std::vector<std::shared_ptr<RawBuffer>>* bufs = nullptr;
+            int r0 = 0;
+            int r_cnt = 0;
+            size_t sb = 0;
+            size_t dst_off = 0;
+            uint8_t* dst_ptr = nullptr;
+            size_t nbytes = 0;
+        };
+        PendingD2H pending[2];
+        int slot = 0;
 
-    struct PendingD2H {
-        bool active = false;
-        enum class Kind { Blocks, Contig } kind = Kind::Contig;
-        std::vector<GlobalBlock>* blks = nullptr;
-        int r0 = 0;
-        int r_cnt = 0;
-        size_t sb = 0;
-        size_t dst_off = 0;
-        uint8_t* dst_ptr = nullptr;
-        size_t nbytes = 0;
-    };
-    PendingD2H pending[2];
-    int slot = 0;
-
-    auto drain_slot = [&](int s) {
-        if (!pending[s].active) return;
-        CUDA_CHECK(cudaEventSynchronize(dma_ev_[s]));
-        const PendingD2H& p = pending[s];
-        if (p.kind == PendingD2H::Kind::Blocks) {
-            for (int ri = 0; ri < p.r_cnt; ++ri) {
-                std::memcpy((*p.blks)[p.r0 + ri].data.data() + p.dst_off,
-                            dma_buf_[s] + static_cast<size_t>(ri) * p.sb, p.sb);
+        auto drain_slot = [&](int s) {
+            if (!pending[s].active) return;
+            CUDA_CHECK(cudaEventSynchronize(dma_ev_[s]));
+            const PendingD2H& p = pending[s];
+            if (p.kind == PendingD2H::Kind::Blocks) {
+                for (int ri = 0; ri < p.r_cnt; ++ri) {
+                    std::memcpy((*p.bufs)[p.r0 + ri]->data() + p.dst_off,
+                                dma_buf_[s] + static_cast<size_t>(ri) * p.sb, p.sb);
+                }
+            } else {
+                std::memcpy(p.dst_ptr, dma_buf_[s], p.nbytes);
             }
-        } else {
-            std::memcpy(p.dst_ptr, dma_buf_[s], p.nbytes);
-        }
-        pending[s].active = false;
-    };
+            pending[s].active = false;
+        };
 
-    if (!missing.empty()) {
-        const size_t blk_bytes = global_block_bytes();
-        std::vector<std::pair<int, int>> runs;
-        size_t mi = 0;
-        while (mi < missing.size()) {
-            int run_start = missing[mi];
-            size_t mi_end = mi + 1;
-            while (mi_end < missing.size() && missing[mi_end] == missing[mi_end - 1] + 1) {
-                ++mi_end;
+        if (!missing.empty()) {
+            std::vector<std::pair<int, int>> runs;
+            size_t mi = 0;
+            while (mi < missing.size()) {
+                int run_start = missing[mi];
+                size_t mi_end = mi + 1;
+                while (mi_end < missing.size() && missing[mi_end] == missing[mi_end - 1] + 1) {
+                    ++mi_end;
+                }
+                runs.emplace_back(run_start, static_cast<int>(mi_end - mi));
+                mi = mi_end;
             }
-            runs.emplace_back(run_start, static_cast<int>(mi_end - mi));
-            mi = mi_end;
-        }
-        for (int ri = static_cast<int>(runs.size()) - 1; ri >= 0; --ri) {
-            const int run_start = runs[ri].first;
-            const int run_cnt = runs[ri].second;
-            std::vector<GlobalBlock> new_blks(run_cnt);
-            for (int r = 0; r < run_cnt; ++r) {
-                new_blks[r].hash = bhashes[run_start + r];
-                new_blks[r].data.allocate(blk_bytes);
-                new_blks[r].bytes = blk_bytes;
-            }
-            for (int arr = 0; arr < 4; ++arr) {
-                const size_t sb = arr_block_slice_bytes(arr);
-                const int max_b_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
-                for (int r0 = 0; r0 < run_cnt; r0 += max_b_chunk) {
-                    const int r_cnt = std::min(max_b_chunk, run_cnt - r0);
-                    const size_t xfer_b = static_cast<size_t>(r_cnt) * sb;
-                    for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                        drain_slot(slot);
-                        const uint8_t* d_src = global_dev_ptr(kv, arr, g, (run_start + r0) * kPagesPerBlock);
-                        CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, xfer_b, cudaMemcpyDeviceToHost, stream));
-                        CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                        pending[slot] = PendingD2H{
-                            true, PendingD2H::Kind::Blocks,
-                            &new_blks, r0, r_cnt, sb, arr_offset_in_block(arr, g), nullptr, 0
-                        };
-                        slot ^= 1;
+            for (int ri = static_cast<int>(runs.size()) - 1; ri >= 0; --ri) {
+                const int run_start = runs[ri].first;
+                const int run_cnt = runs[ri].second;
+                std::vector<std::shared_ptr<RawBuffer>> new_bufs(run_cnt);
+                for (int r = 0; r < run_cnt; ++r) {
+                    new_bufs[r] = std::make_shared<RawBuffer>();
+                    new_bufs[r]->allocate(blk_bytes);
+                }
+                for (int arr = 0; arr < 4; ++arr) {
+                    const size_t sb = arr_block_slice_bytes(arr);
+                    const int max_b_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
+                    for (int r0 = 0; r0 < run_cnt; r0 += max_b_chunk) {
+                        const int r_cnt = std::min(max_b_chunk, run_cnt - r0);
+                        const size_t xfer_b = static_cast<size_t>(r_cnt) * sb;
+                        for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
+                            drain_slot(slot);
+                            const uint8_t* d_src = global_dev_ptr(kv, arr, g, (run_start + r0) * kPagesPerBlock);
+                            CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, xfer_b, cudaMemcpyDeviceToHost, stream));
+                            CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                            pending[slot] = PendingD2H{
+                                true, PendingD2H::Kind::Blocks,
+                                &new_bufs, r0, r_cnt, sb, arr_offset_in_block(arr, g), nullptr, 0
+                            };
+                            slot ^= 1;
+                        }
+                    }
+                }
+                drain_slot(0);
+                drain_slot(1);
+                for (int r = run_cnt - 1; r >= 0; --r) {
+                    GlobalBlock gb;
+                    gb.hash = bhashes[run_start + r];
+                    gb.data = std::move(new_bufs[r]);
+                    gb.bytes = blk_bytes;
+                    if (blocks_.count(gb.hash)) continue;
+                    evict_until_fit(gb.bytes, ram_ts_start, (persist_blocks_to_disk && disk_enabled()) ? &unstored_blks : nullptr);
+                    if (used_bytes_ + gb.bytes <= max_bytes_) {
+                        block_lru_.push_front(gb.hash);
+                        gb.lru_it = block_lru_.begin();
+                        gb.last_used = ++ram_lru_clock_;
+                        used_bytes_ += gb.bytes;
+                        blocks_.emplace(gb.hash, std::move(gb));
+                    } else if (persist_blocks_to_disk && disk_enabled()) {
+                        unstored_blks.push_back(std::move(gb));
                     }
                 }
             }
-            drain_slot(0);
-            drain_slot(1);
-            for (int r = run_cnt - 1; r >= 0; --r) {
-                if (disk_enabled() && !disk_blocks_.count(new_blks[r].hash)) {
-                    (void)persist_block(new_blks[r]);
+        }
+
+        if (need_snap) {
+            const int tail_toks = n_snap % kBlockTokens;
+            const int tail_pages = (tail_toks + kv::kPageSize - 1) / kv::kPageSize;
+            const size_t snap_bytes = swa_snapshot_bytes(tail_pages);
+            const bool fits_ram = (snap_bytes <= max_bytes_);
+            if (fits_ram || need_disk_snap) {
+                auto pay = std::make_shared<SwaSnapPayload>();
+                const size_t swa_total = kv::swa_pool_bytes();
+                pay->swa_ring.allocate(swa_total);
+                const uint8_t* d_swa = static_cast<const uint8_t*>(engine.kv_swa_pool_ptr());
+                for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
+                    const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
+                    drain_slot(slot);
+                    CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_swa + off, chunk, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                    pending[slot] = PendingD2H{
+                        true, PendingD2H::Kind::Contig,
+                        nullptr, 0, 0, 0, 0, pay->swa_ring.data() + off, chunk
+                    };
+                    slot ^= 1;
                 }
-                if (blocks_.count(new_blks[r].hash)) continue;
-                evict_until_fit(new_blks[r].bytes);
-                if (used_bytes_ + new_blks[r].bytes <= max_bytes_) {
-                    block_lru_.push_front(new_blks[r].hash);
-                    new_blks[r].lru_it = block_lru_.begin();
-                    used_bytes_ += new_blks[r].bytes;
-                    blocks_.emplace(new_blks[r].hash, std::move(new_blks[r]));
+
+                if (tail_pages > 0) {
+                    const size_t tail_bytes = snap_bytes - swa_total;
+                    pay->tail_global.allocate(tail_bytes);
+                    const int start_page = full_blocks * kPagesPerBlock;
+                    for (int arr = 0; arr < 4; ++arr) {
+                        const size_t sb = static_cast<size_t>(tail_pages) * arr_page_bytes(arr);
+                        for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
+                            drain_slot(slot);
+                            const uint8_t* d_src = global_dev_ptr(kv, arr, g, start_page);
+                            const size_t dst_off = arr_offset_in_tail(arr, g, tail_pages);
+                            CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, sb, cudaMemcpyDeviceToHost, stream));
+                            CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                            pending[slot] = PendingD2H{
+                                true, PendingD2H::Kind::Contig,
+                                nullptr, 0, 0, 0, 0, pay->tail_global.data() + dst_off, sb
+                            };
+                            slot ^= 1;
+                        }
+                    }
+                }
+                drain_slot(0);
+                drain_slot(1);
+
+                SwaSnapshot sn;
+                sn.key = skey;
+                sn.tail_pages = tail_pages;
+                sn.payload = std::move(pay);
+                sn.bytes = snap_bytes;
+                if (fits_ram) {
+                    evict_until_fit(snap_bytes, ram_ts_start, (persist_blocks_to_disk && disk_enabled()) ? &unstored_blks : nullptr);
+                    if (used_bytes_ + snap_bytes <= max_bytes_) {
+                        snap_lru_.push_front(sn.key);
+                        sn.lru_it = snap_lru_.begin();
+                        sn.last_used = ++ram_lru_clock_;
+                        used_bytes_ += snap_bytes;
+                        snapshots_.emplace(sn.key, std::move(sn));
+                    } else if (need_disk_snap) {
+                        unstored_snap = std::make_unique<SwaSnapshot>(std::move(sn));
+                    }
+                } else if (need_disk_snap) {
+                    unstored_snap = std::make_unique<SwaSnapshot>(std::move(sn));
                 }
             }
+        }
+    }
+
+    {
+        auto sit = snapshots_.find(skey);
+        if (sit != snapshots_.end()) {
+            sit->second.last_used = ++ram_lru_clock_;
+            snap_lru_.splice(snap_lru_.begin(), snap_lru_, sit->second.lru_it);
         }
         for (int b = full_blocks - 1; b >= 0; --b) {
             auto bit = blocks_.find(bhashes[b]);
             if (bit != blocks_.end()) {
+                bit->second.last_used = ++ram_lru_clock_;
                 block_lru_.splice(block_lru_.begin(), block_lru_, bit->second.lru_it);
-            }
-            if (disk_enabled()) {
-                auto dit = disk_blocks_.find(bhashes[b]);
-                if (dit != disk_blocks_.end()) {
-                    disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
-                }
             }
         }
     }
 
-    if (need_snap) {
-        const int tail_toks = n_snap % kBlockTokens;
-        const int tail_pages = (tail_toks + kv::kPageSize - 1) / kv::kPageSize;
-        const size_t snap_bytes = swa_snapshot_bytes(tail_pages);
-        const bool fits_ram = (snap_bytes <= max_bytes_);
-        if (fits_ram || need_disk_snap) {
-            SwaSnapshot sn;
-            sn.key = skey;
-            sn.tail_pages = tail_pages;
-            const size_t swa_total = kv::swa_pool_bytes();
-            sn.swa_ring.allocate(swa_total);
-            const uint8_t* d_swa = static_cast<const uint8_t*>(engine.kv_swa_pool_ptr());
-            for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
-                const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
-                drain_slot(slot);
-                CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_swa + off, chunk, cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                pending[slot] = PendingD2H{
-                    true, PendingD2H::Kind::Contig,
-                    nullptr, 0, 0, 0, 0, sn.swa_ring.data() + off, chunk
-                };
-                slot ^= 1;
-            }
+    if (out_task && disk_enabled() && (persist_swa_to_disk || persist_blocks_to_disk)) {
+        auto impl = std::make_unique<DiskPersistTask::Impl>();
+        impl->persist_blocks = persist_blocks_to_disk;
+        impl->persist_snap = persist_swa_to_disk;
+        impl->skey = skey;
+        impl->bhashes = bhashes;
 
-            if (tail_pages > 0) {
-                const size_t tail_bytes = snap_bytes - swa_total;
-                sn.tail_global.allocate(tail_bytes);
-                const int start_page = full_blocks * kPagesPerBlock;
-                for (int arr = 0; arr < 4; ++arr) {
-                    const size_t sb = static_cast<size_t>(tail_pages) * arr_page_bytes(arr);
-                    for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                        drain_slot(slot);
-                        const uint8_t* d_src = global_dev_ptr(kv, arr, g, start_page);
-                        const size_t dst_off = arr_offset_in_tail(arr, g, tail_pages);
-                        CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, sb, cudaMemcpyDeviceToHost, stream));
-                        CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                        pending[slot] = PendingD2H{
-                            true, PendingD2H::Kind::Contig,
-                            nullptr, 0, 0, 0, 0, sn.tail_global.data() + dst_off, sb
-                        };
-                        slot ^= 1;
+        if (persist_blocks_to_disk) {
+            std::unordered_map<Hash128, const GlobalBlock*, Hash128Hasher> unstored_map;
+            unstored_map.reserve(unstored_blks.size());
+            for (const auto& ub : unstored_blks) {
+                unstored_map[ub.hash] = &ub;
+            }
+            for (int b = full_blocks - 1; b >= 0; --b) {
+                const Hash128& h = bhashes[b];
+                if (disk_blocks_.count(h)) continue;
+                auto bit = blocks_.find(h);
+                if (bit != blocks_.end() && bit->second.data) {
+                    impl->blocks_to_write.push_back(DiskPersistTask::Impl::PendingBlock{h, bit->second.data, bit->second.bytes});
+                } else {
+                    auto uit = unstored_map.find(h);
+                    if (uit != unstored_map.end() && uit->second->data) {
+                        impl->blocks_to_write.push_back(
+                            DiskPersistTask::Impl::PendingBlock{h, uit->second->data, uit->second->bytes});
                     }
                 }
             }
-            drain_slot(0);
-            drain_slot(1);
-            sn.bytes = snap_bytes;
-            if (need_disk_snap) {
-                (void)persist_snapshot(sn);
-            }
-            if (fits_ram) {
-                evict_until_fit(snap_bytes);
-                if (used_bytes_ + snap_bytes <= max_bytes_) {
-                    snap_lru_.push_front(sn.key);
-                    sn.lru_it = snap_lru_.begin();
-                    used_bytes_ += snap_bytes;
-                    snapshots_.emplace(sn.key, std::move(sn));
+        }
+
+        if (persist_swa_to_disk) {
+            impl->has_snap = true;
+            if (!disk_snapshots_.count(skey)) {
+                if (unstored_snap && unstored_snap->payload) {
+                    impl->tail_pages = unstored_snap->tail_pages;
+                    impl->snap_bytes = unstored_snap->bytes;
+                    impl->snap_payload = unstored_snap->payload;
+                } else {
+                    auto sit = snapshots_.find(skey);
+                    if (sit != snapshots_.end() && sit->second.payload) {
+                        impl->tail_pages = sit->second.tail_pages;
+                        impl->snap_bytes = sit->second.bytes;
+                        impl->snap_payload = sit->second.payload;
+                    }
                 }
             }
         }
-    } else if (have_ram_snap && need_disk_snap) {
-        auto sit = snapshots_.find(skey);
-        if (sit != snapshots_.end()) {
-            (void)persist_snapshot(sit->second);
-        }
+        out_task->impl = std::move(impl);
     }
 
     publish_stats();
+    auto t1 = std::chrono::high_resolution_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+void PrefixCache::persist_staged(DiskPersistTask&& task) {
+    if (!disk_enabled() || task.empty()) return;
+    auto impl = std::move(task.impl);
+
+    std::lock_guard<std::mutex> dlk(disk_io_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int b = static_cast<int>(impl->bhashes.size()) - 1; b >= 0; --b) {
+            auto dit = disk_blocks_.find(impl->bhashes[b]);
+            if (dit != disk_blocks_.end()) {
+                dit->second.last_used = ++disk_lru_clock_;
+                disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
+                disk_manifest_dirty_ = true;
+            }
+        }
+    }
+
+    if (impl->persist_snap && impl->has_snap && impl->snap_payload &&
+        impl->snap_bytes > 0 && impl->snap_bytes <= disk_max_bytes_) {
+        bool already = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            already = (disk_snapshots_.count(impl->skey) != 0);
+        }
+        if (!already) {
+            std::string final_path;
+            if (write_snapshot_file(impl->skey, impl->tail_pages, *impl->snap_payload, final_path)) {
+                std::vector<std::string> to_unlink;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (!disk_snapshots_.count(impl->skey)) {
+                        evict_disk_until_fit(impl->snap_bytes, &to_unlink);
+                        if (disk_used_bytes_ + impl->snap_bytes <= disk_max_bytes_) {
+                            const uint64_t ts = ++disk_lru_clock_;
+                            disk_snap_lru_.push_front(impl->skey);
+                            disk_snapshots_.emplace(
+                                impl->skey,
+                                DiskSnapEntry{final_path, impl->snap_bytes, impl->tail_pages, ts, disk_snap_lru_.begin()});
+                            disk_used_bytes_ += impl->snap_bytes;
+                            ++disk_writes_;
+                            disk_manifest_dirty_ = true;
+                        } else {
+                            to_unlink.push_back(final_path);
+                        }
+                    }
+                }
+                for (const auto& p : to_unlink) unlink(p.c_str());
+            }
+        }
+    }
+
+    if (impl->persist_blocks) {
+        for (const auto& pb : impl->blocks_to_write) {
+            if (!pb.data || pb.bytes == 0 || pb.bytes > disk_max_bytes_) continue;
+            bool already = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                already = (disk_blocks_.count(pb.hash) != 0);
+            }
+            if (already) continue;
+
+            std::string final_path;
+            if (!write_block_file(pb.hash, *pb.data, final_path)) continue;
+
+            std::vector<std::string> to_unlink;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!disk_blocks_.count(pb.hash)) {
+                    evict_disk_until_fit(pb.bytes, &to_unlink);
+                    if (disk_used_bytes_ + pb.bytes <= disk_max_bytes_) {
+                        const uint64_t ts = ++disk_lru_clock_;
+                        disk_block_lru_.push_front(pb.hash);
+                        disk_blocks_.emplace(pb.hash, DiskBlockEntry{final_path, pb.bytes, ts, disk_block_lru_.begin()});
+                        disk_used_bytes_ += pb.bytes;
+                        ++disk_writes_;
+                        disk_manifest_dirty_ = true;
+                    } else {
+                        to_unlink.push_back(final_path);
+                    }
+                }
+            }
+            for (const auto& p : to_unlink) unlink(p.c_str());
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dsit = disk_snapshots_.find(impl->skey);
+        if (dsit != disk_snapshots_.end()) {
+            dsit->second.last_used = ++disk_lru_clock_;
+            disk_snap_lru_.splice(disk_snap_lru_.begin(), disk_snap_lru_, dsit->second.lru_it);
+            disk_manifest_dirty_ = true;
+        }
+        for (int b = static_cast<int>(impl->bhashes.size()) - 1; b >= 0; --b) {
+            auto dit = disk_blocks_.find(impl->bhashes[b]);
+            if (dit != disk_blocks_.end()) {
+                dit->second.last_used = ++disk_lru_clock_;
+                disk_block_lru_.splice(disk_block_lru_.begin(), disk_block_lru_, dit->second.lru_it);
+                disk_manifest_dirty_ = true;
+            }
+        }
+        publish_stats();
+    }
+
+    flush_manifest_locked();
+}
+
+double PrefixCache::save_state(
+    MuseGlimmerEngine& engine,
+    const std::vector<int32_t>& tokens,
+    const std::vector<ImageSpan>& image_spans,
+    bool save_swa_snapshot,
+    bool persist_swa_to_disk,
+    bool persist_blocks_to_disk
+) {
+    auto t0 = std::chrono::high_resolution_clock::now();
+    DiskPersistTask task;
+    (void)stage_save_state(
+        engine, tokens, image_spans, save_swa_snapshot,
+        persist_swa_to_disk, persist_blocks_to_disk, &task);
+    if (!task.empty()) {
+        persist_staged(std::move(task));
+    }
     auto t1 = std::chrono::high_resolution_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }

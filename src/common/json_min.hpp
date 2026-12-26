@@ -98,8 +98,10 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 128;
     std::string_view s_;
     size_t pos_ = 0;
+    int depth_ = 0;
 
     void skip_ws() {
         while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
@@ -196,11 +198,17 @@ private:
                     case 'u': {
                         uint32_t cp = parse_hex4();
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (pos_ + 2 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
-                                pos_ += 2;
-                                uint32_t lo = parse_hex4();
-                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                throw std::runtime_error("Unpaired high UTF-16 surrogate in JSON string");
                             }
+                            pos_ += 2;
+                            uint32_t lo = parse_hex4();
+                            if (lo < 0xDC00 || lo > 0xDFFF) {
+                                throw std::runtime_error("Invalid low UTF-16 surrogate in JSON string");
+                            }
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw std::runtime_error("Unpaired low UTF-16 surrogate in JSON string");
                         }
                         append_utf8(out, cp);
                         break;
@@ -260,6 +268,13 @@ private:
     }
 
     Value parse_array() {
+        if (++depth_ > kMaxDepth) {
+            throw std::runtime_error("JSON nesting depth exceeds maximum");
+        }
+        struct DepthGuard {
+            int& d;
+            ~DepthGuard() { --d; }
+        } dg{depth_};
         expect('[');
         Array arr;
         skip_ws();
@@ -274,6 +289,13 @@ private:
     }
 
     Value parse_object() {
+        if (++depth_ > kMaxDepth) {
+            throw std::runtime_error("JSON nesting depth exceeds maximum");
+        }
+        struct DepthGuard {
+            int& d;
+            ~DepthGuard() { --d; }
+        } dg{depth_};
         expect('{');
         Object obj;
         skip_ws();

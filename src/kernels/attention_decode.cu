@@ -389,6 +389,194 @@ __device__ __forceinline__ void warp_attend_tile16(
     }
 }
 
+template <bool QK_FP32>
+__device__ __forceinline__ void warp_attend_tile16_splitq(
+    const uint32_t q_lo[4][4],
+    const uint32_t* s_q_hi,
+    int tid,
+    const uint4* s_k,
+    const uint4* s_v,
+    int n16_offset,
+    int k_ld_row,
+    int k_ld_u4_off,
+    int v_ld_row_off,
+    int v_ld_u4_off,
+    int t,
+    float sm_scale_log2,
+    uint16_t valid_col_mask,
+    float& m0,
+    float& m1,
+    float& l0,
+    float& l1,
+    float o_acc[16][4]
+) {
+    float s_f[2][4];
+    float rm0 = -FLT_MAX, rm1 = -FLT_MAX;
+    const int k_row_base = n16_offset * 16 + k_ld_row;
+
+    if constexpr (QK_FP32) {
+        s_f[0][0] = s_f[0][1] = s_f[0][2] = s_f[0][3] = 0.0f;
+        s_f[1][0] = s_f[1][1] = s_f[1][2] = s_f[1][3] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int c_u4 = ks * 2 + k_ld_u4_off;
+            uint32_t b[4];
+            ldmatrix_x4(b, &s_k[swz_u4(k_row_base, c_u4)]);
+            uint32_t b0[2] = {b[0], b[1]};
+            uint32_t b1[2] = {b[2], b[3]};
+            mma_m16n8k16_f32(s_f[0], q_lo[ks], b0);
+            mma_m16n8k16_f32(s_f[1], q_lo[ks], b1);
+        }
+        #pragma unroll
+        for (int ks = 4; ks < 8; ++ks) {
+            const int bo = (ks - 4) * 4;
+            uint32_t qh[4] = {
+                s_q_hi[(bo + 0) * 512 + tid],
+                s_q_hi[(bo + 1) * 512 + tid],
+                s_q_hi[(bo + 2) * 512 + tid],
+                s_q_hi[(bo + 3) * 512 + tid],
+            };
+            const int c_u4 = ks * 2 + k_ld_u4_off;
+            uint32_t b[4];
+            ldmatrix_x4(b, &s_k[swz_u4(k_row_base, c_u4)]);
+            uint32_t b0[2] = {b[0], b[1]};
+            uint32_t b1[2] = {b[2], b[3]};
+            mma_m16n8k16_f32(s_f[0], qh, b0);
+            mma_m16n8k16_f32(s_f[1], qh, b1);
+        }
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int ca = n * 8 + t * 2;
+            const bool va = ((valid_col_mask >> ca) & 1u) != 0u;
+            const bool vb = ((valid_col_mask >> (ca + 1)) & 1u) != 0u;
+            s_f[n][0] = va ? (s_f[n][0] * sm_scale_log2) : -FLT_MAX;
+            s_f[n][1] = vb ? (s_f[n][1] * sm_scale_log2) : -FLT_MAX;
+            s_f[n][2] = va ? (s_f[n][2] * sm_scale_log2) : -FLT_MAX;
+            s_f[n][3] = vb ? (s_f[n][3] * sm_scale_log2) : -FLT_MAX;
+            rm0 = fmaxf(rm0, fmaxf(s_f[n][0], s_f[n][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_f[n][2], s_f[n][3]));
+        }
+    } else {
+        uint32_t s_h[2][2] = {{0u, 0u}, {0u, 0u}};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int c_u4 = ks * 2 + k_ld_u4_off;
+            uint32_t b[4];
+            ldmatrix_x4(b, &s_k[swz_u4(k_row_base, c_u4)]);
+            uint32_t b0[2] = {b[0], b[1]};
+            uint32_t b1[2] = {b[2], b[3]};
+            mma_m16n8k16_f16(s_h[0], q_lo[ks], b0);
+            mma_m16n8k16_f16(s_h[1], q_lo[ks], b1);
+        }
+        #pragma unroll
+        for (int ks = 4; ks < 8; ++ks) {
+            const int bo = (ks - 4) * 4;
+            uint32_t qh[4] = {
+                s_q_hi[(bo + 0) * 512 + tid],
+                s_q_hi[(bo + 1) * 512 + tid],
+                s_q_hi[(bo + 2) * 512 + tid],
+                s_q_hi[(bo + 3) * 512 + tid],
+            };
+            const int c_u4 = ks * 2 + k_ld_u4_off;
+            uint32_t b[4];
+            ldmatrix_x4(b, &s_k[swz_u4(k_row_base, c_u4)]);
+            uint32_t b0[2] = {b[0], b[1]};
+            uint32_t b1[2] = {b[2], b[3]};
+            mma_m16n8k16_f16(s_h[0], qh, b0);
+            mma_m16n8k16_f16(s_h[1], qh, b1);
+        }
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const float2 f0 = unpack_half2(s_h[n][0]);
+            const float2 f1 = unpack_half2(s_h[n][1]);
+            const int ca = n * 8 + t * 2;
+            const bool va = ((valid_col_mask >> ca) & 1u) != 0u;
+            const bool vb = ((valid_col_mask >> (ca + 1)) & 1u) != 0u;
+            s_f[n][0] = va ? (f0.x * sm_scale_log2) : -FLT_MAX;
+            s_f[n][1] = vb ? (f0.y * sm_scale_log2) : -FLT_MAX;
+            s_f[n][2] = va ? (f1.x * sm_scale_log2) : -FLT_MAX;
+            s_f[n][3] = vb ? (f1.y * sm_scale_log2) : -FLT_MAX;
+            rm0 = fmaxf(rm0, fmaxf(s_f[n][0], s_f[n][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_f[n][2], s_f[n][3]));
+        }
+    }
+
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+    const float p00 = (s_f[0][0] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[0][0] - rm0);
+    const float p01 = (s_f[0][1] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[0][1] - rm0);
+    const float p02 = (s_f[0][2] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[0][2] - rm1);
+    const float p03 = (s_f[0][3] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[0][3] - rm1);
+    const float p10 = (s_f[1][0] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[1][0] - rm0);
+    const float p11 = (s_f[1][1] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[1][1] - rm0);
+    const float p12 = (s_f[1][2] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[1][2] - rm1);
+    const float p13 = (s_f[1][3] == -FLT_MAX) ? 0.0f : ptx_exp2f(s_f[1][3] - rm1);
+
+    float psum0 = p00 + p01 + p10 + p11;
+    float psum1 = p02 + p03 + p12 + p13;
+    psum0 += __shfl_xor_sync(0xffffffffu, psum0, 1);
+    psum0 += __shfl_xor_sync(0xffffffffu, psum0, 2);
+    psum1 += __shfl_xor_sync(0xffffffffu, psum1, 1);
+    psum1 += __shfl_xor_sync(0xffffffffu, psum1, 2);
+
+    const float m_new0 = fmaxf(m0, rm0);
+    const float m_new1 = fmaxf(m1, rm1);
+    const float alpha0 = (m0 == -FLT_MAX) ? 0.0f : ptx_exp2f(m0 - m_new0);
+    const float alpha1 = (m1 == -FLT_MAX) ? 0.0f : ptx_exp2f(m1 - m_new1);
+    const float beta0 = (rm0 == -FLT_MAX) ? 0.0f : (psum0 * ptx_exp2f(rm0 - m_new0));
+    const float beta1 = (rm1 == -FLT_MAX) ? 0.0f : (psum1 * ptx_exp2f(rm1 - m_new1));
+    l0 = l0 * alpha0 + beta0;
+    l1 = l1 * alpha1 + beta1;
+    m0 = m_new0;
+    m1 = m_new1;
+
+    #pragma unroll
+    for (int dn8 = 0; dn8 < 16; ++dn8) {
+        o_acc[dn8][0] *= alpha0;
+        o_acc[dn8][1] *= alpha0;
+        o_acc[dn8][2] *= alpha1;
+        o_acc[dn8][3] *= alpha1;
+    }
+
+    const float inv_p0 = (psum0 > 0.0f) ? (1.0f / psum0) : 0.0f;
+    const float inv_p1 = (psum1 > 0.0f) ? (1.0f / psum1) : 0.0f;
+    uint32_t p_frag[4] = {
+        pack_half2(p00 * inv_p0, p01 * inv_p0),
+        pack_half2(p02 * inv_p1, p03 * inv_p1),
+        pack_half2(p10 * inv_p0, p11 * inv_p0),
+        pack_half2(p12 * inv_p1, p13 * inv_p1),
+    };
+
+    const int v_row = n16_offset * 16 + v_ld_row_off;
+    #pragma unroll
+    for (int dn16 = 0; dn16 < 8; ++dn16) {
+        const int v_u4 = dn16 * 2 + v_ld_u4_off;
+        uint32_t vf[4];
+        ldmatrix_x4_trans(vf, &s_v[swz_u4(v_row, v_u4)]);
+        uint32_t v0[2] = {vf[0], vf[1]};
+        uint32_t v1[2] = {vf[2], vf[3]};
+        uint32_t to0[2] = {0u, 0u};
+        uint32_t to1[2] = {0u, 0u};
+        mma_m16n8k16_f16(to0, p_frag, v0);
+        mma_m16n8k16_f16(to1, p_frag, v1);
+        const float2 f00 = unpack_half2(to0[0]);
+        const float2 f01 = unpack_half2(to0[1]);
+        const float2 f10 = unpack_half2(to1[0]);
+        const float2 f11 = unpack_half2(to1[1]);
+        o_acc[dn16 * 2 + 0][0] = fmaf(beta0, f00.x, o_acc[dn16 * 2 + 0][0]);
+        o_acc[dn16 * 2 + 0][1] = fmaf(beta0, f00.y, o_acc[dn16 * 2 + 0][1]);
+        o_acc[dn16 * 2 + 0][2] = fmaf(beta1, f01.x, o_acc[dn16 * 2 + 0][2]);
+        o_acc[dn16 * 2 + 0][3] = fmaf(beta1, f01.y, o_acc[dn16 * 2 + 0][3]);
+        o_acc[dn16 * 2 + 1][0] = fmaf(beta0, f10.x, o_acc[dn16 * 2 + 1][0]);
+        o_acc[dn16 * 2 + 1][1] = fmaf(beta0, f10.y, o_acc[dn16 * 2 + 1][1]);
+        o_acc[dn16 * 2 + 1][2] = fmaf(beta1, f11.x, o_acc[dn16 * 2 + 1][2]);
+        o_acc[dn16 * 2 + 1][3] = fmaf(beta1, f11.y, o_acc[dn16 * 2 + 1][3]);
+    }
+}
+
 template <int K_BC, bool QK_FP32>
 __device__ __forceinline__ void warp_attend_tile(
     const uint32_t q_frag[8][4],
@@ -1403,81 +1591,37 @@ void splitk_flash_decode_global_w16_bc64_cp3_kernel(
     }
 
     if (has_inf) {
-        uint32_t q_frag[8][4];
-        if (q_active) {
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                q_frag[ks][0] = q_lo[ks][0];
-                q_frag[ks][1] = q_lo[ks][1];
-                q_frag[ks][2] = q_lo[ks][2];
-                q_frag[ks][3] = q_lo[ks][3];
-            }
-            #pragma unroll
-            for (int ks = 4; ks < 8; ++ks) {
-                const int bo = (ks - 4) * 4;
-                q_frag[ks][0] = s_q_hi[(bo + 0) * 512 + tid];
-                q_frag[ks][1] = s_q_hi[(bo + 1) * 512 + tid];
-                q_frag[ks][2] = s_q_hi[(bo + 2) * 512 + tid];
-                q_frag[ks][3] = s_q_hi[(bo + 3) * 512 + tid];
-            }
-        }
         const int inf_m = m_active;
         const int lora_start = (d_params->lora_row_start >= 0 && d_params->lora_row_start < inf_m)
             ? d_params->lora_row_start : inf_m;
         const uint32_t mask = (q_active && q_row_g < kMaxSpecRows) ? d_params->batch_mask[q_row_g] : 0u;
 
-        if (lora_start > 0) {
-            const int n_a = lora_start;
-            const int n_a_tiles = (n_a + 15) >> 4;
-            for (int r = t_row; r < n_a_tiles * 16; r += 32) {
+        #pragma unroll 1
+        for (int phase = 0; phase < 2; ++phase) {
+            const int p_off = (phase == 0) ? 0 : lora_start;
+            const int p_len = (phase == 0) ? lora_start : (inf_m - lora_start);
+            if (p_len <= 0) continue;
+            const int n_tiles = (p_len + 15) >> 4;
+            for (int r = t_row; r < n_tiles * 16; r += 32) {
                 uint4 kv_k = make_uint4(0u, 0u, 0u, 0u);
                 uint4 kv_v = make_uint4(0u, 0u, 0u, 0u);
-                if (r < n_a) load_inflight_u4<false>(kv, layer_local_idx, kvh, r, t_u4, kv_k, kv_v);
+                if (r < p_len) load_inflight_u4<false>(kv, layer_local_idx, kvh, p_off + r, t_u4, kv_k, kv_v);
                 s_k[swz_u4(r, t_u4)] = kv_k;
                 s_v[swz_u4(r, t_u4)] = kv_v;
             }
             __syncthreads();
-            if (q_active) {
-                for (int nt = 0; nt < n_a_tiles; ++nt) {
-                    const int base_kr = nt * 16;
+            if (q_active && (phase == 0 || ((mask >> lora_start) != 0u))) {
+                for (int nt = 0; nt < n_tiles; ++nt) {
+                    const int base_k = nt * 16;
                     uint16_t vmask = 0u;
                     for (int c = 0; c < 16; ++c) {
-                        const int kr = base_kr + c;
-                        if (kr < n_a && ((mask >> kr) & 1u)) vmask |= static_cast<uint16_t>(1u << c);
+                        const int kb = base_k + c;
+                        const int kr = p_off + kb;
+                        if (kb < p_len && ((mask >> kr) & 1u)) vmask |= static_cast<uint16_t>(1u << c);
                     }
                     if (vmask != 0u) {
-                        warp_attend_tile16<P2_QK_FP32>(
-                            q_frag, s_k, s_v, nt,
-                            k_ld_row, k_ld_u4_off, v_ld_row_off, v_ld_u4_off, t,
-                            sm_scale_log2, vmask, m0, m1, l0, l1, o_acc);
-                    }
-                }
-            }
-            __syncthreads();
-        }
-        if (lora_start < inf_m) {
-            const int n_b = inf_m - lora_start;
-            const int n_b_tiles = (n_b + 15) >> 4;
-            for (int r = t_row; r < n_b_tiles * 16; r += 32) {
-                uint4 kv_k = make_uint4(0u, 0u, 0u, 0u);
-                uint4 kv_v = make_uint4(0u, 0u, 0u, 0u);
-                if (r < n_b) load_inflight_u4<false>(kv, layer_local_idx, kvh, lora_start + r, t_u4, kv_k, kv_v);
-                s_k[swz_u4(r, t_u4)] = kv_k;
-                s_v[swz_u4(r, t_u4)] = kv_v;
-            }
-            __syncthreads();
-            if (q_active && ((mask >> lora_start) != 0u)) {
-                for (int nt = 0; nt < n_b_tiles; ++nt) {
-                    const int base_kb = nt * 16;
-                    uint16_t vmask = 0u;
-                    for (int c = 0; c < 16; ++c) {
-                        const int kb = base_kb + c;
-                        const int kr = lora_start + kb;
-                        if (kb < n_b && ((mask >> kr) & 1u)) vmask |= static_cast<uint16_t>(1u << c);
-                    }
-                    if (vmask != 0u) {
-                        warp_attend_tile16<P2_QK_FP32>(
-                            q_frag, s_k, s_v, nt,
+                        warp_attend_tile16_splitq<P2_QK_FP32>(
+                            q_lo, s_q_hi, tid, s_k, s_v, nt,
                             k_ld_row, k_ld_u4_off, v_ld_row_off, v_ld_u4_off, t,
                             sm_scale_log2, vmask, m0, m1, l0, l1, o_acc);
                     }

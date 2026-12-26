@@ -369,14 +369,25 @@ MuseGlimmerEngine::MuseGlimmerEngine(
     CUDA_CHECK(cudaEventRecord(commit_params_copied_ev_, stream_));
     CUDA_CHECK(cudaEventRecord(embed_copied_ev_, stream_));
 
-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, size_t(30) * 1024 * 1024));
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    l2_persist_bytes_ = std::min(size_t(36) * 1024 * 1024, static_cast<size_t>(prop.persistingL2CacheMaxSize));
+    if (prop.accessPolicyMaxWindowSize > 0) {
+        l2_persist_bytes_ = std::min(l2_persist_bytes_, static_cast<size_t>(prop.accessPolicyMaxWindowSize));
+    }
+    if (l2_persist_bytes_ > 0) {
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_persist_bytes_));
+    }
 
     {
         std::vector<int32_t> w1(1, 0);
         std::vector<int32_t> w21(21, 0);
+        std::vector<int32_t> w256(256, 0);
         (void)prefill(w1, {}, 1);
         reset_kv();
         (void)prefill(w21, {}, 1);
+        reset_kv();
+        (void)prefill(w256, {}, 1);
         reset_kv();
     }
 
@@ -584,7 +595,7 @@ void MuseGlimmerEngine::forward_layers(int m, bool is_prefill, bool fuse_final_n
                 mlp_gate_f16_, mlp_up_f16_,
                 lw.mlp_down_proj.trellis, lw.mlp_down_proj.suh, lw.mlp_down_proj.svh,
                 branch_f32_, m, I, H, lw.mlp_down_proj.bits, lw.mlp_down_proj.half_k, true,
-                work_union_, work_bytes_, size_t(26) * 1024 * 1024, stream_);
+                work_union_, work_bytes_, size_t(34) * 1024 * 1024, stream_);
         } else if (use_h3_mlp) {
             ops::swiglu_guad_had_f16(
                 mlp_gate_f16_, mlp_up_f16_,
@@ -658,7 +669,7 @@ int32_t MuseGlimmerEngine::compute_last_logits(
     ops::logits_softcap_topk(
         logits_f32_, 1, Npad, cfg_.vocab_size, cfg_.output_multiplier,
         cfg_.final_logit_softcapping, k, out_logits != nullptr,
-        d_topk_ids_, d_topk_vals_, stream_);
+        d_topk_ids_, d_topk_vals_, stream_, work_union_, work_bytes_);
     CUDA_CHECK(cudaMemcpyAsync(
         h_topk_ids_, d_topk_ids_, static_cast<size_t>(k) * sizeof(int32_t),
         cudaMemcpyDeviceToHost, stream_));
@@ -689,7 +700,8 @@ int32_t MuseGlimmerEngine::prefill(
     const std::vector<ImageSpan>& image_spans,
     int topk_k,
     int32_t* out_topk_ids,
-    float* out_topk_vals
+    float* out_topk_vals,
+    const std::function<bool()>& should_cancel
 ) {
     if (tokens.empty()) return -1;
     const int H = cfg_.hidden_size;
@@ -726,10 +738,15 @@ int32_t MuseGlimmerEngine::prefill(
         }
     };
     L2WindowGuard l2_guard(stream_, work_union_,
-                           std::min(work_bytes_, size_t(30) * 1024 * 1024),
-                           total >= prefill_recon_threshold_);
+                           std::min(work_bytes_, l2_persist_bytes_),
+                           l2_persist_bytes_ > 0 && total >= prefill_recon_threshold_);
 
     while (offset < total) {
+        if (should_cancel && should_cancel()) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            reset_kv();
+            return -2;
+        }
         const int chunk_m = std::min(kMaxUbatch, total - offset);
         const bool is_last_chunk = (offset + chunk_m == total);
 
@@ -839,6 +856,7 @@ void MuseGlimmerEngine::run_spec_forward_body(int m, int topk_k) {
     const int H = cfg_.hidden_size;
     const int Npad = weights_.lm_head.out_features_padded;
 
+    kv::commit_kv(kv_, d_swa_idx_, d_global_idx_, d_params_, m, stream_);
     ops::embed_bf16_to_f32_rmsnorm(embed_stage_bf16_, x_f32_, m, H, cfg_.rms_norm_eps, stream_);
     forward_layers(m, false, true);
     const bool lm_prerot = (m <= 16);
@@ -849,7 +867,7 @@ void MuseGlimmerEngine::run_spec_forward_body(int m, int topk_k) {
     ops::logits_softcap_topk(
         logits_f32_, m, Npad, cfg_.vocab_size, cfg_.output_multiplier,
         cfg_.final_logit_softcapping, topk_k, false,
-        d_topk_ids_, d_topk_vals_, stream_);
+        d_topk_ids_, d_topk_vals_, stream_, work_union_, work_bytes_);
     CUDA_CHECK(cudaMemcpyAsync(
         h_topk_ids_, d_topk_ids_,
         static_cast<size_t>(m) * topk_k * sizeof(int32_t),
@@ -874,6 +892,9 @@ void MuseGlimmerEngine::forward_spec_batch(
     }
     if (topk_k <= 0 || topk_k > ops::kMaxTopK) {
         throw std::runtime_error("forward_spec_batch: topk_k must be in 1..64");
+    }
+    if (step_params.commit_count < 0 || step_params.commit_count > m) {
+        throw std::runtime_error("forward_spec_batch: commit_count out of range");
     }
 
     const int H = cfg_.hidden_size;
@@ -935,6 +956,7 @@ void MuseGlimmerEngine::forward_spec_batch(
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    committed_len_ += step_params.commit_count;
     if (out_topk_ids) {
         std::memcpy(out_topk_ids, h_topk_ids_, static_cast<size_t>(m) * topk_k * sizeof(int32_t));
     }

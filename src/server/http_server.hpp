@@ -84,7 +84,7 @@ private:
     std::atomic<uint64_t> req_counter_{0};
 
     void handle_client(int fd);
-    void handle_chat_completions(int fd, const std::string& body);
+    void handle_chat_completions(int fd, std::string body);
     void wait_for_workers();
 
     bool send_all(int fd, const void* data, size_t len) const;

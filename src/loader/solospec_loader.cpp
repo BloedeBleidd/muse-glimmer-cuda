@@ -201,8 +201,21 @@ SoloSpecAdapter load_solospec_adapter(
         ti.dtype = v.at("dtype").as_string();
         for (const auto& d : v.at("shape").as_array()) ti.shape.push_back(d.as_i64());
         const auto& offs = v.at("data_offsets").as_array();
-        ti.offset = static_cast<size_t>(offs[0].as_i64());
-        ti.nbytes = static_cast<size_t>(offs[1].as_i64()) - ti.offset;
+        if (offs.size() != 2) {
+            throw std::runtime_error("Invalid data_offsets for SoloSpec tensor " + k);
+        }
+        const int64_t raw_b0 = offs[0].as_i64();
+        const int64_t raw_b1 = offs[1].as_i64();
+        if (raw_b0 < 0 || raw_b1 < raw_b0) {
+            throw std::runtime_error("Invalid data_offsets range for SoloSpec tensor " + k);
+        }
+        const size_t b0 = static_cast<size_t>(raw_b0);
+        const size_t b1 = static_cast<size_t>(raw_b1);
+        if (b1 > mf.size - mf.data_base) {
+            throw std::runtime_error("SoloSpec tensor data_offsets exceed file size for " + k);
+        }
+        ti.offset = b0;
+        ti.nbytes = b1 - b0;
         tensors.emplace(k, std::move(ti));
     }
     if (tensors.size() != static_cast<size_t>(cfg.num_hidden_layers) * 8) {

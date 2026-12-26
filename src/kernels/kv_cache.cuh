@@ -216,12 +216,12 @@ void qk_norm_rope_kv_write_hybrid(
 );
 
 /**
- * @brief Commits accepted in-flight KV rows across all 52 layers into the committed KV cache.
+ * @brief Commits accepted in-flight KV rows across all 52 layers in a single 52-CTA wave.
  * @param kv Hybrid KV cache device view.
  * @param d_swa_idx Device array `[52]` mapping layer index to SWA pool index or -1.
  * @param d_global_idx Device array `[52]` mapping layer index to global pool index or -1.
  * @param d_params Device step parameters supplying `commit_count`, `commit_src_row[]`, and `commit_dst_pos[]`.
- * @param commit_launch_cap Upper bound on rows launched by the grid.
+ * @param commit_launch_cap Positive launch gate; no-ops on host when `<= 0`.
  * @param stream CUDA stream for launch.
  */
 void commit_kv(
