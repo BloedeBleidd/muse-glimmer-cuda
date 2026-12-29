@@ -2,22 +2,24 @@
 
 #include "../common/config.hpp"
 #include "../common/step_params.hpp"
+#include "../kernels/draft_lmq.cuh"
 #include "../kernels/kv_cache.cuh"
 #include "../loader/safetensors_loader.hpp"
-#include "../loader/solospec_loader.hpp"
-#include <cuda_bf16.h>
+#include "dflash2.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <memory>
 #include <string>
 #include <vector>
 
 namespace mge {
 
+/**
+ * @brief Contiguous BF16 vision embedding span aligned to `<|patch|>` token positions in a prompt.
+ */
 struct ImageSpan {
     int token_offset = 0;
     int n_tokens = 0;
@@ -26,32 +28,49 @@ struct ImageSpan {
     uint64_t digest_hi = 0;
 };
 
-struct LayerMgmTables {
-    const uint16_t** qkvg_b = nullptr;
-    const half** qkvg_suh = nullptr;
-    const half** qkvg_svh = nullptr;
-    void** qkvg_c = nullptr;
-    const int* qkvg_size_n = nullptr;
-    const int* qkvg_n_stride = nullptr;
-    const int* qkvg_had_src = nullptr;
-
-    const uint16_t** mlp_b = nullptr;
-    const half** mlp_suh = nullptr;
-    const half** mlp_svh = nullptr;
-    void** mlp_c = nullptr;
+/**
+ * @brief Non-owning view of already-allocated idle engine VRAM pools reusable by zero-VRAM vision encoding.
+ */
+struct VisionScratchPools {
+    void* overlay_ptr = nullptr;
+    size_t overlay_bytes = 0;
+    void* stage_ptr = nullptr;
+    size_t stage_bytes = 0;
+    void* aux0_ptr = nullptr;
+    size_t aux0_bytes = 0;
+    void* aux1_ptr = nullptr;
+    size_t aux1_bytes = 0;
 };
 
+/**
+ * @brief Startup options configuring weights, DFlash-2 drafter, 1-bit screening, and hybrid KV sizing.
+ */
+struct EngineOptions {
+    std::string model_dir;
+    std::string dflash2_dir;
+    int max_seq = kv::kMaxSeqDefault;
+    int forced_dev_ctx = 0;
+    int df_lm_rescore = 24;
+    float df_beta = 4.0f;
+    float df_q_beta = 9.0f;
+    size_t vram_limit_bytes = 15200ull * 1024ull * 1024ull;
+};
+
+/**
+ * @brief Core CUDA-graphed Muse Glimmer 1.5 30B inference engine with DFlash-2 and hybrid Q4_0 KV cache.
+ */
 class MuseGlimmerEngine {
 public:
+    static constexpr int kVerWidths[3] = {2, 8, 16};
+    static constexpr int kNumVer = 3;
+    static constexpr int kCtxWidths[3] = {4, 8, 16};
+    static constexpr int kNumCtx = 3;
+
     /**
-     * @brief Constructs the inference engine, loads model weights, and allocates GPU/host pools.
-     * @param model_dir Directory containing `config.json` and EXL3 `.safetensors` files.
-     * @param max_seq Maximum supported sequence length (must be a multiple of `kv::kPageSize`).
+     * @brief Loads EXL3 weights, DFlash-2 drafter, 1-bit screening `lm_head`, hybrid KV cache, and captures graphs.
+     * @param opts Engine configuration options.
      */
-    explicit MuseGlimmerEngine(
-        const std::string& model_dir,
-        int max_seq = kv::kMaxSeqDefault
-    );
+    explicit MuseGlimmerEngine(const EngineOptions& opts);
     ~MuseGlimmerEngine();
 
     MuseGlimmerEngine(const MuseGlimmerEngine&) = delete;
@@ -59,177 +78,318 @@ public:
 
     const MuseGlimmerConfig& config() const { return cfg_; }
     const ModelWeights& weights() const { return weights_; }
-    const kv::KvCacheView& kv_view() const { return kv_; }
+    const kv::HybridKvCache& kv_cache() const { return kv_; }
+    kv::HybridKvCache& kv_cache_mut() { return kv_; }
     int max_seq() const { return max_seq_; }
-    int max_pages() const { return max_pages_; }
-    int committed_len() const { return committed_len_; }
-    void set_committed_len(int len) { committed_len_ = len; }
+    int kv_dev_ctx() const { return kv_.dev_ctx; }
+    int committed_len() const { return pos_; }
     cudaStream_t stream() const { return stream_; }
-    void* kv_swa_pool_ptr() const { return kv_swa_pool_; }
-    int lm_head_n_pad() const { return weights_.lm_head.out_features_padded; }
-    size_t scratch_bytes() const { return scratch_bytes_; }
-    size_t kv_bytes() const { return kv_bytes_; }
+    int lm_head_n_pad() const { return lm_head_n_; }
+    int df_lm_rescore() const { return df_lm_rescore_; }
+    float df_beta() const { return df_beta_; }
+    float df_q_beta() const { return df_q_beta_; }
+    int df_min_pos() const { return df_.min_pos(); }
+
     size_t weights_bytes() const { return weights_.gpu_pool_bytes; }
-    size_t solospec_bytes() const { return solospec_ ? solospec_->gpu_pool_bytes : 0; }
-    bool has_solospec() const { return solospec_ != nullptr; }
-    const SoloSpecAdapter& solospec() const { return *solospec_; }
+    size_t drafter_bytes() const { return df_.vram_bytes() + df_lmq_.vram_bytes; }
+    size_t kv_bytes() const { return kv_.vram_bytes; }
+    size_t kv_host_bytes() const { return kv_.host_bytes; }
+    size_t scratch_bytes() const { return scratch_bytes_; }
 
     /**
-     * @brief Loads the SoloSpec LoRA adapter onto the GPU for speculative decoding.
-     * @param adapter_dir Directory containing the SoloSpec-MLX adapter files.
-     * @param fp16_mode If true, keeps adapter weights in FP16; otherwise quantizes to FP8 E4M3.
+     * @brief Returns idle pre-allocated GPU scratch regions reusable by zero-VRAM vision encoding between passes.
      */
-    void load_solospec(const std::string& adapter_dir, bool fp16_mode = false);
+    size_t idle_overlay_bytes() const { return overlay_floats() * sizeof(float); }
+    VisionScratchPools vision_scratch_pools() const;
 
     /**
-     * @brief Destroys all cached CUDA Graph executables for speculative decode steps.
+     * @brief Sets the committed KV length after external prefix cache restoration and syncs device position counters.
      */
-    void clear_spec_graphs();
+    void set_committed_len(int len);
 
     /**
-     * @brief Resets committed KV cache state and sequence length to zero.
+     * @brief Resets committed sequence position, SWA KV rings, DFlash-2 min_pos, and cancels any queued round.
      */
     void reset_kv();
 
     /**
-     * @brief Prints GPU arena sizes, own-process NVML usage, and global VRAM statistics.
-     * @param label Section label included in the printed report.
+     * @brief Exports all 5 DFlash-2 Q8_0 KV rings to host buffer `dst` (`DFlash2Drafter::kv_snapshot_bytes()`).
+     */
+    void export_df_kv(uint8_t* dst, cudaStream_t stream) const;
+
+    /**
+     * @brief Imports all 5 DFlash-2 Q8_0 KV rings from host buffer `src` and restores `min_pos`.
+     */
+    void import_df_kv(const uint8_t* src, int min_pos, cudaStream_t stream);
+
+    /**
+     * @brief Updates the earliest valid logical position in DFlash-2's sliding-window KV rings.
+     */
+    void set_df_min_pos(int min_pos);
+
+    /**
+     * @brief Prints arena sizes, NVML process VRAM, and device global memory statistics.
      */
     void print_vram_summary(const char* label) const;
 
     /**
-     * @brief Ingests a prompt suffix in batched chunks and computes logits for the final token only.
-     * @param tokens Prompt token IDs to append at `committed_len()`.
-     * @param image_spans Optional pre-encoded BF16 vision embeddings matching `image_token_id` positions in `tokens`.
-     * @param topk_k Optional number of top logits to write (1..`ops::kMaxTopK`), or 0 for argmax only.
-     * @param out_topk_ids Optional host buffer receiving `topk_k` token IDs if non-null.
-     * @param out_topk_vals Optional host buffer receiving `topk_k` softcapped logit values if non-null.
-     * @param should_cancel Optional predicate polled between chunks; cancels and resets KV when returning true.
-     * @return Argmax next token ID, -1 if `tokens` is empty, or -2 if cancelled.
+     * @brief Prefills a prompt suffix in 256-row INT8 wide chunks and leaves final-token logits in `d_logits_m[0]`.
+     * @param tokens Prompt suffix token IDs appended at `committed_len()`.
+     * @param image_spans Optional pre-encoded BF16 vision spans whose offsets are relative to `tokens`.
+     * @param should_cancel Optional predicate polled between wide chunks; resets KV and returns `-2` when true.
+     * @return Greedy next token ID for the final prompt token, `-1` if `tokens` is empty, or `-2` if cancelled.
      */
     int32_t prefill(
         const std::vector<int32_t>& tokens,
         const std::vector<ImageSpan>& image_spans = {},
-        int topk_k = 0,
-        int32_t* out_topk_ids = nullptr,
-        float* out_topk_vals = nullptr,
         const std::function<bool()>& should_cancel = {}
     );
 
     /**
-     * @brief Runs a single-token decode step, commits its KV entry, and returns full softcapped logits.
-     * @param token_id Input token ID in `[0, vocab_size)`.
-     * @param pos Logical sequence position in `[0, max_seq)`.
-     * @param out_logits Output vector resized to `vocab_size` containing softcapped FP32 logits.
+     * @brief Resets device repetition/presence/frequency penalty count table to zero.
      */
-    void step_token_logits(int32_t token_id, int32_t pos, std::vector<float>& out_logits);
+    void reset_penalty_history();
 
     /**
-     * @brief Executes a fixed-shape speculative batch forward (1..24 rows) with optional CUDA Graph replay.
-     * @param token_ids Host array of `step_params.m` input token IDs.
-     * @param step_params Per-step positions, masks, and LoRA/in-flight KV controls copied to device.
-     * @param topk_k Number of top logits reduced on GPU per row (1..`ops::kMaxTopK`).
-     * @param use_graph Enables CUDA Graph capture/replay (graph cache is strictly capped).
-     * @param out_topk_ids Host output buffer of size `step_params.m * topk_k` for token IDs.
-     * @param out_topk_vals Host output buffer of size `step_params.m * topk_k` for logit values.
+     * @brief Queues optional GPU penalties and either exact `SamplingCand` extraction or greedy argmax readback.
      */
-    void forward_spec_batch(
-        const int32_t* token_ids,
-        const DeviceStepParams& step_params,
-        int topk_k,
-        bool use_graph,
-        int32_t* out_topk_ids,
-        float* out_topk_vals
+    void queue_choice(
+        int rows,
+        bool stochastic,
+        bool use_gpu_penalties,
+        float temp,
+        float rep_pen,
+        float pres_pen,
+        float freq_pen = 0.0f
     );
 
     /**
-     * @brief Commits accepted in-flight KV rows to logical destination positions and advances `committed_len()`.
-     * @param commit_count Number of rows to commit (`0..kMaxSpecRows`).
-     * @param src_rows Host array of source indices inside the in-flight KV buffer.
-     * @param dst_pos Host array of logical destination positions in the committed KV cache.
+     * @brief Queues a full DFlash-2 draft + target tree verification + choice readback round asynchronously.
      */
-    void commit_spec_rows(int commit_count, const int32_t* src_rows, const int32_t* dst_pos);
+    void queue_dflash_round(
+        int32_t tok0,
+        int p0,
+        const DraftControl& ctl,
+        bool stochastic,
+        bool use_gpu_penalties,
+        float temp,
+        float rep_pen,
+        float pres_pen,
+        float freq_pen = 0.0f
+    );
+
+    /**
+     * @brief Queues a linear 16-token verbatim verification round bypassing DFlash-2 drafting.
+     */
+    void queue_verbatim_round(
+        const int32_t* toks,
+        int p0,
+        bool use_gpu_penalties,
+        float rep_pen,
+        float pres_pen,
+        float freq_pen = 0.0f
+    );
+
+    /**
+     * @brief Compacts accepted speculative KV rows, updates `committed_len()`, injects DFlash-2 taps, and records penalties.
+     */
+    void commit_spec_round(int p0, const SpecPath& path, bool moved, bool record_penalties);
+
+    /**
+     * @brief Copies full softcapped FP32 logits of verification row `row` into pinned host buffer `host_logits_row()`.
+     */
+    const float* load_logits_row(int row);
+
+    /**
+     * @brief Synchronizes the primary compute stream.
+     */
+    void sync_stream();
+
+    bool round_fits() const { return pos_ < max_seq_ - kMaxVer - 1; }
+    bool is_round_queued() const { return round_queued_; }
+    int32_t queued_tok() const { return queued_tok_; }
+    int queued_pos() const { return queued_pos_; }
+    bool queued_is_verbatim() const { return queued_verbatim_; }
+    void clear_queued_flag() { round_queued_ = false; }
+
+    const int32_t* host_pred_ids() const { return h_pred_id_; }
+    const DraftHostOut& host_draft() const { return *h_draft_; }
+    const SamplingCand* host_cands() const { return h_cand_; }
 
 private:
-    void forward_layers(int m, bool is_prefill, bool fuse_final_norm);
-    void run_spec_forward_body(int m, int topk_k);
-    int32_t compute_last_logits(
-        int last_row_idx,
-        std::vector<float>* out_logits,
-        int topk_k = 0,
-        int32_t* out_topk_ids = nullptr,
-        float* out_topk_vals = nullptr
+    enum Range { kHot = 0, kCold = 1, kNumRange = 2 };
+
+    struct Pass {
+        std::function<void()> record;
+        cudaGraphExec_t ex[kNumRange] = {};
+    };
+
+    static constexpr int kXs13 = 2 * 13 + 1;
+    static constexpr int kXsRows = 5 * kXs13;
+    static constexpr int kMaxSplitGu = 4;
+    static constexpr size_t kPartFloats = static_cast<size_t>(kMaxVer) * std::max({
+        static_cast<size_t>(kMaxSplit) * (2 * kQDim + 2 * kKvDim),
+        static_cast<size_t>(kMaxSplit) * kH,
+        static_cast<size_t>(kMaxSplitGu) * 2 * kI
+    });
+    static constexpr size_t kAttnSlots = static_cast<size_t>(kMaxVer) * kHeads * kv::kTcSplits;
+
+    static constexpr size_t kOvGate = 0;
+    static constexpr size_t kOvQ = kQDim;
+    static constexpr size_t kOvQkv = 2 * kQDim;
+    static constexpr size_t kOvX4 = 2 * kH;
+    static constexpr int kWideSplitO = 1;
+    static constexpr int kWideSplitDown = 2;
+
+    template <typename T>
+    void dev_alloc(T*& p, size_t n);
+
+    size_t overlay_front() const;
+    size_t overlay_floats() const;
+    void bind_overlay();
+
+    int split_attn() const;
+    int split_sub() const;
+    int split_gu() const;
+    int tap_slot_of(int layer) const;
+
+    template <int M>
+    half* xrot_slot(int i) const { return d_xrot_h_ + static_cast<size_t>(i) * M * kH; }
+
+    float* ovw(size_t off) const { return d_overlay_ + off * kWideM; }
+    int8_t* wide_x4(int i) const { return reinterpret_cast<int8_t*>(ovw(kOvX4)) + static_cast<size_t>(i) * kWideM * kH; }
+    float* wide_xs(int i) const { return d_xs_wide_ + static_cast<size_t>(i) * kXs13 * kWideM; }
+
+    template <int M, int N_ROT>
+    void step_residual(
+        const Exl3Linear* sub,
+        const float* post_w,
+        int tap_slot,
+        const float* pre_w,
+        const Exl3Linear* const (&next)[N_ROT]
     );
+    template <int M> void step_qkvg(const LayerWeights& ly);
+    template <int M> void step_prep(int l, const LayerWeights& ly);
+    template <int M> void step_attn(int l);
+    template <int M> void step_gate_rot(int l, const LayerWeights& ly);
+    template <int M> void step_sub(const Exl3Linear& w, int K);
+    template <int M> void step_gate_up(const LayerWeights& ly);
+    template <int M> void step_swiglu(const LayerWeights& ly);
+    template <int M> void record_forward_m();
+
+    template <int N_ROT>
+    void wide_residual(
+        const Exl3Linear* sub,
+        int split,
+        const float* post_w,
+        const float* pre_w,
+        const Exl3Linear* const (&next)[N_ROT]
+    );
+    void wide_qkvg(const LayerWeights& ly);
+    void wide_prep(int l, const LayerWeights& ly);
+    void wide_attn(int l);
+    void wide_gate_rot(const LayerWeights& ly);
+    void wide_o(const LayerWeights& ly);
+    void wide_gate_up(const LayerWeights& ly);
+    void wide_swiglu(const LayerWeights& ly);
+    void wide_down(const LayerWeights& ly);
+    template <bool DO_TAPS> void record_wide_prefill();
+
+    void stage_layer(int full_idx);
+    void wait_stage(int layer);
+    cudaGraphExec_t capture(const std::function<void()>& fn);
+    cudaGraphExec_t get_graph(Pass& p, Range r);
+    void launch_pass(Pass& p, int at, int rows);
+    void capture_graphs();
+    void destroy_graphs();
+
+    void record_df_block();
+    void record_df_head();
+    void record_df_select();
+    void set_linear_tree();
+    void launch_df_ctx(int rows);
+    void ensure_img_embs_capacity(size_t need_rows);
 
     MuseGlimmerConfig cfg_;
     ModelWeights weights_;
-    std::unique_ptr<SoloSpecAdapter> solospec_;
+    DFlash2Drafter df_;
+    kernels::DraftLmQ df_lmq_{};
+    kv::HybridKvCache kv_{};
+
     int max_seq_ = kv::kMaxSeqDefault;
-    int max_pages_ = kv::kMaxPagesDefault;
-    int committed_len_ = 0;
-    int splits_swa_ = 16;
-    int splits_global_ = 35;
-    int prefill_recon_threshold_ = 32;
+    int pos_ = 0;
+    int lm_head_n_ = kVocab;
+    int sm_count_ = 70;
+    int df_lm_rescore_ = 24;
+    float df_beta_ = 4.0f;
+    float df_q_beta_ = 9.0f;
+    int tap_layers_[5] = {2, 14, 26, 38, 50};
+
+    bool round_queued_ = false;
+    bool queued_verbatim_ = false;
+    int32_t queued_tok_ = 0;
+    int queued_pos_ = 0;
 
     cudaStream_t stream_ = nullptr;
+    cudaStream_t cold_stream_ = nullptr;
+    cudaEvent_t ev_stage_free_ = nullptr;
+    cudaEvent_t ev_stage_full_ = nullptr;
+    Range capture_range_ = kHot;
 
-    std::vector<int> layer_local_idx_;
-    int32_t* d_swa_idx_ = nullptr;
-    int32_t* d_global_idx_ = nullptr;
-    double* d_rope_inv_freq_ = nullptr;
-    float2* d_rope_cos_sin_ = nullptr;
-
-    void* scratch_pool_ = nullptr;
+    std::vector<void*> scratch_allocs_;
     size_t scratch_bytes_ = 0;
 
-    float* x_f32_ = nullptr;
-    half* h_f16_ = nullptr;
-    float* branch_f32_ = nullptr;
-    half* a_had_f16_ = nullptr;
-    int* exl3_locks_ = nullptr;
-    DeviceStepParams* d_params_ = nullptr;
-    float* lora_partial_f32_ = nullptr;
-    int32_t* d_topk_ids_ = nullptr;
-    float* d_topk_vals_ = nullptr;
+    double* d_rope_inv_freq_ = nullptr;
+    float2* d_rope_cs_ = nullptr;
 
-    __nv_bfloat16* embed_stage_bf16_ = nullptr;
-    half* q_f16_ = nullptr;
-    half* k_f16_ = nullptr;
-    half* v_f16_ = nullptr;
-    half* gate_f16_ = nullptr;
-    half* attn_out_f16_ = nullptr;
-    half* gated_out_f16_ = nullptr;
-    half* mlp_gate_f16_ = nullptr;
-    half* mlp_up_f16_ = nullptr;
-    float* logits_f32_ = nullptr;
+    float* d_overlay_ = nullptr;
+    size_t ov_front_ = 0;
+    float* d_h_m_ = nullptr;
+    float* d_logits_m_ = nullptr;
+    float* d_q_m_ = nullptr;
+    float* d_part_ = nullptr;
+    float* d_part_o_ = nullptr;
+    float* d_part_ml_ = nullptr;
+    half* d_xrot_h_ = nullptr;
+    int8_t* d_xq_wide_ = nullptr;
+    float* d_xs_wide_ = nullptr;
+    float* d_taps_m_ = nullptr;
 
-    void* work_union_ = nullptr;
-    size_t work_bytes_ = 0;
-    size_t l2_persist_bytes_ = 0;
-    float* splitk_partial_o_ = nullptr;
-    float2* splitk_partial_ml_ = nullptr;
+    int32_t* d_toks_ = nullptr;
+    int32_t* d_pos_ = nullptr;
+    int32_t* d_df_pos_ = nullptr;
+    int* d_valid_ = nullptr;
+    int* d_df_valid_ = nullptr;
+    float* d_am_v_ = nullptr;
+    int32_t* d_am_i_ = nullptr;
+    int32_t* d_pred_id_ = nullptr;
+    float* d_tk_v_ = nullptr;
+    int32_t* d_tk_i_ = nullptr;
+    int* d_hist_ = nullptr;
+    SamplingCand* d_cand_ = nullptr;
+    int* d_last_ = nullptr;
+    int32_t* d_df_toks_ = nullptr;
+    SpecTree* d_tree_ = nullptr;
+    int* d_row_map_ = nullptr;
+    DraftHostOut* d_draft_ = nullptr;
+    const uint16_t** d_img_ptr_ = nullptr;
 
-    std::vector<LayerMgmTables> mgm_tables_;
+    uint16_t* h_img_embs_pin_ = nullptr;
+    const uint16_t* d_img_embs_mapped_ = nullptr;
+    size_t img_embs_cap_rows_ = 0;
 
-    void* kv_swa_pool_ = nullptr;
-    void* kv_global_pool_ = nullptr;
-    void* kv_inflight_pool_ = nullptr;
-    int32_t* kv_page_table_ = nullptr;
-    size_t kv_bytes_ = 0;
-    kv::KvCacheView kv_{};
+    int32_t* h_pred_id_ = nullptr;
+    DraftHostOut* h_draft_ = nullptr;
+    SpecTree* h_linear_ = nullptr;
+    SamplingCand* h_cand_ = nullptr;
+    float* h_row_ = nullptr;
 
-    DeviceStepParams* h_params_ = nullptr;
-    DeviceStepParams* h_commit_params_ = nullptr;
-    cudaEvent_t params_copied_ev_ = nullptr;
-    cudaEvent_t commit_params_copied_ev_ = nullptr;
-    __nv_bfloat16* h_embed_stage_ = nullptr;
-    cudaEvent_t embed_copied_ev_ = nullptr;
-    int32_t* h_topk_ids_ = nullptr;
-    float* h_topk_vals_ = nullptr;
-
-    static constexpr size_t kMaxSpecGraphs = 4;
-    std::map<uint64_t, cudaGraphExec_t> spec_graphs_;
-    std::map<uint64_t, bool> spec_graph_warmed_;
+    Pass ex_step1_;
+    Pass ex_ver_[kNumVer];
+    Pass ex_wide_;
+    Pass ex_wide_tap_;
+    cudaGraphExec_t ex_df_draft_ = nullptr;
+    cudaGraphExec_t ex_df_ctx_[kNumCtx] = {};
 };
 
 }

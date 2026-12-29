@@ -14,6 +14,7 @@ artifacts/
 *.bin
 
 diff.txt
+assets/*.png
 
 .vscode/
 .idea/

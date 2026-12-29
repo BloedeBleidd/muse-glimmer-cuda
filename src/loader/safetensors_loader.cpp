@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -39,7 +40,10 @@ struct MappedShard {
     MappedShard& operator=(const MappedShard&) = delete;
     MappedShard(MappedShard&& o) noexcept
         : fd(o.fd), data(o.data), file_size(o.file_size), data_base(o.data_base) {
-        o.fd = -1; o.data = nullptr; o.file_size = 0; o.data_base = 0;
+        o.fd = -1;
+        o.data = nullptr;
+        o.file_size = 0;
+        o.data_base = 0;
     }
 };
 
@@ -58,10 +62,29 @@ float bf16_bits_to_f32(uint16_t b) {
     return f;
 }
 
+bool is_supported_w16(int64_t w16) {
+    switch (w16) {
+        case 32:
+        case 40:
+        case 48:
+        case 56:
+        case 64:
+        case 72:
+        case 80:
+        case 96:
+        case 112:
+        case 128:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool is_vision_key(std::string_view key) {
     return key.starts_with("model.vision_tower.") ||
            key.starts_with("model.vision_adapter.") ||
-           key.starts_with("model.vision_projection.");
+           key.starts_with("model.vision_projection.") ||
+           key.starts_with("model.perception_emb_norm.");
 }
 
 bool is_gpu_whitelist_key(std::string_view key) {
@@ -106,11 +129,13 @@ ModelWeights::ModelWeights(ModelWeights&& o) noexcept
       gpu_pool(o.gpu_pool),
       gpu_pool_bytes(o.gpu_pool_bytes),
       embed_tokens_host(o.embed_tokens_host),
+      embed_tokens_dev(o.embed_tokens_dev),
       embed_tokens_bytes(o.embed_tokens_bytes),
       skipped_vision_tensors(o.skipped_vision_tensors),
       loaded_gpu_tensors(o.loaded_gpu_tensors) {
     o.gpu_pool = nullptr;
     o.embed_tokens_host = nullptr;
+    o.embed_tokens_dev = nullptr;
 }
 
 ModelWeights& ModelWeights::operator=(ModelWeights&& o) noexcept {
@@ -123,23 +148,38 @@ ModelWeights& ModelWeights::operator=(ModelWeights&& o) noexcept {
         gpu_pool = o.gpu_pool;
         gpu_pool_bytes = o.gpu_pool_bytes;
         embed_tokens_host = o.embed_tokens_host;
+        embed_tokens_dev = o.embed_tokens_dev;
         embed_tokens_bytes = o.embed_tokens_bytes;
         skipped_vision_tensors = o.skipped_vision_tensors;
         loaded_gpu_tensors = o.loaded_gpu_tensors;
         o.gpu_pool = nullptr;
         o.embed_tokens_host = nullptr;
+        o.embed_tokens_dev = nullptr;
     }
     return *this;
 }
 
 ModelWeights load_model_weights(const std::string& model_dir, const MuseGlimmerConfig& cfg) {
-    const std::string index_path = model_dir + "/model.safetensors.index.json";
-    auto idx_json = json::parse_file(index_path);
-    const auto& wm = idx_json.at("weight_map").as_object();
-
     std::set<std::string> shard_names;
-    for (const auto& [k, v] : wm) {
-        shard_names.insert(v.as_string());
+    const std::string index_path = model_dir + "/model.safetensors.index.json";
+    if (std::filesystem::exists(index_path)) {
+        auto idx_json = json::parse_file(index_path);
+        const auto& wm = idx_json.at("weight_map").as_object();
+        for (const auto& [k, v] : wm) {
+            if (!is_vision_key(k)) shard_names.insert(v.as_string());
+        }
+    } else if (std::filesystem::exists(model_dir + "/model.safetensors")) {
+        shard_names.insert("model.safetensors");
+    } else {
+        for (const auto& de : std::filesystem::directory_iterator(model_dir)) {
+            const std::string fn = de.path().filename().string();
+            if (fn.ends_with(".safetensors") && fn.find("vision") == std::string::npos) {
+                shard_names.insert(fn);
+            }
+        }
+    }
+    if (shard_names.empty()) {
+        throw std::runtime_error("No safetensors shards found in: " + model_dir);
     }
 
     std::vector<MappedShard> shards;
@@ -164,7 +204,7 @@ ModelWeights load_model_weights(const std::string& model_dir, const MuseGlimmerC
                 continue;
             }
             if (!is_gpu_whitelist_key(key) && key != "model.language_model.embed_tokens.weight") {
-                throw std::runtime_error("Unexpected tensor key outside whitelist/embed/vision: " + key);
+                continue;
             }
             TensorLoc loc;
             loc.shard_idx = sidx;
@@ -265,8 +305,13 @@ ModelWeights load_model_weights(const std::string& model_dir, const MuseGlimmerC
         throw std::runtime_error("Unexpected embed_tokens shape/dtype");
     }
     mw.embed_tokens_bytes = emb_loc.nbytes;
-    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&mw.embed_tokens_host),
-                             mw.embed_tokens_bytes, cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc(
+        reinterpret_cast<void**>(&mw.embed_tokens_host),
+        mw.embed_tokens_bytes,
+        cudaHostAllocMapped | cudaHostAllocPortable));
+    void* dev_ptr = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, mw.embed_tokens_host, 0));
+    mw.embed_tokens_dev = static_cast<const uint16_t*>(dev_ptr);
     std::memcpy(mw.embed_tokens_host, raw_ptr(emb_loc), mw.embed_tokens_bytes);
 
     auto bind_exl3 = [&](const std::string& prefix, int expected_in, int expected_out_min) -> Exl3Linear {
@@ -283,15 +328,14 @@ ModelWeights load_model_weights(const std::string& model_dir, const MuseGlimmerC
         if (k != expected_in || n_pad < expected_out_min || sl.shape[0] != k || vl.shape[0] != n_pad) {
             throw std::runtime_error("Shape mismatch for EXL3 tensor " + prefix);
         }
-        if (tile_u16 == 56) { w.bits = 3; w.half_k = true; }
-        else if (tile_u16 == 64) { w.bits = 4; w.half_k = false; }
-        else if (tile_u16 == 80) { w.bits = 5; w.half_k = false; }
-        else if (tile_u16 == 96) { w.bits = 6; w.half_k = false; }
-        else throw std::runtime_error("Unsupported trellis tile_u16=" + std::to_string(tile_u16) + " for " + prefix);
+        if (!is_supported_w16(tile_u16)) {
+            throw std::runtime_error("Unsupported trellis tile_u16=" + std::to_string(tile_u16) + " for " + prefix);
+        }
 
         w.in_features = static_cast<int>(k);
         w.out_features_padded = static_cast<int>(n_pad);
-        w.trellis = reinterpret_cast<const uint16_t*>(pool_base + gpu_offsets.at(prefix + ".trellis"));
+        w.w16 = static_cast<int>(tile_u16);
+        w.trellis = reinterpret_cast<const uint32_t*>(pool_base + gpu_offsets.at(prefix + ".trellis"));
         w.suh = reinterpret_cast<const half*>(pool_base + gpu_offsets.at(prefix + ".suh"));
         w.svh = reinterpret_cast<const half*>(pool_base + gpu_offsets.at(prefix + ".svh"));
         return w;
@@ -329,7 +373,7 @@ ModelWeights load_model_weights(const std::string& model_dir, const MuseGlimmerC
     mw.lm_head = bind_exl3("lm_head", cfg.hidden_size, cfg.vocab_size);
 
     std::printf("[Loader] Loaded %zu GPU tensors (raw=%.2f MiB, WeightsPool=%.2f MiB / %.3f GiB), "
-                "skipped %zu vision tensors, pinned embed_tokens=%.2f MiB (%.3f GiB), lm_head.out_pad=%d\n",
+                "skipped %zu vision tensors, mapped pinned embed_tokens=%.2f MiB (%.3f GiB), lm_head.out_pad=%d\n",
                 mw.loaded_gpu_tensors,
                 static_cast<double>(raw_gpu_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(mw.gpu_pool_bytes) / (1024.0 * 1024.0),

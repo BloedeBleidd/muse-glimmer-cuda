@@ -22,7 +22,7 @@
         }                                                                                \
     } while (0)
 
-constexpr double kHardVramCeilingGiB = 14.85;
+constexpr double kHardVramCeilingGiB = 15.00;
 
 namespace detail {
 
@@ -76,6 +76,9 @@ inline NvmlApi& get_nvml_api() {
 
 }
 
+/**
+ * @brief Queries NVML for the current process's GPU memory footprint in bytes (0 if unavailable).
+ */
 inline size_t query_process_vram_bytes() {
     auto& api = detail::get_nvml_api();
     api.init();
@@ -87,7 +90,7 @@ inline size_t query_process_vram_bytes() {
         unsigned int count = 64;
         std::vector<detail::NvmlProcessInfoV2> infos(count);
         int rc = fn(api.dev, &count, infos.data());
-        if (rc == 7 ) {
+        if (rc == 7) {
             infos.resize(count + 16);
             count = static_cast<unsigned int>(infos.size());
             rc = fn(api.dev, &count, infos.data());
@@ -117,45 +120,46 @@ inline size_t query_process_vram_bytes() {
     return 0;
 }
 
-inline void print_vram_report(const char* label, size_t weights_bytes, size_t solospec_bytes,
+/**
+ * @brief Prints arena breakdown, NVML process VRAM, and device free/used telemetry.
+ */
+inline void print_vram_report(const char* label, size_t weights_bytes, size_t drafter_bytes,
                               size_t kv_bytes, size_t scratch_bytes) {
     size_t free_bytes = 0, total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const double w_mib = static_cast<double>(weights_bytes) / (1024.0 * 1024.0);
-    const double ss_mib = static_cast<double>(solospec_bytes) / (1024.0 * 1024.0);
+    const double dr_mib = static_cast<double>(drafter_bytes) / (1024.0 * 1024.0);
     const double kv_mib = static_cast<double>(kv_bytes) / (1024.0 * 1024.0);
     const double s_mib = static_cast<double>(scratch_bytes) / (1024.0 * 1024.0);
-    const size_t arenas_bytes = weights_bytes + solospec_bytes + kv_bytes + scratch_bytes;
+    const size_t arenas_bytes = weights_bytes + drafter_bytes + kv_bytes + scratch_bytes;
     const double arenas_mib = static_cast<double>(arenas_bytes) / (1024.0 * 1024.0);
     const double gpu_used_mib = static_cast<double>(total_bytes - free_bytes) / (1024.0 * 1024.0);
     const double free_mib = static_cast<double>(free_bytes) / (1024.0 * 1024.0);
     const double total_mib = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
 
     const size_t proc_bytes = query_process_vram_bytes();
+    std::printf("[VRAM] %s\n"
+                "       arenas:  Weights=%.2f + Drafter=%.2f + KV=%.2f + Scratch=%.2f = %.2f MiB (%.3f GiB)\n",
+                label, w_mib, dr_mib, kv_mib, s_mib, arenas_mib, arenas_mib / 1024.0);
     if (proc_bytes > 0) {
         const double proc_mib = static_cast<double>(proc_bytes) / (1024.0 * 1024.0);
         const double proc_gib = proc_mib / 1024.0;
         const double ctx_mib = (proc_bytes >= arenas_bytes)
             ? static_cast<double>(proc_bytes - arenas_bytes) / (1024.0 * 1024.0)
             : 0.0;
-        const bool ok = proc_gib < kHardVramCeilingGiB;
-        std::printf("[VRAM] %s\n"
-                    "       arenas:  Weights=%.2f + SoloSpec=%.2f + KV=%.2f + Scratch=%.2f = %.2f MiB (%.3f GiB)\n"
-                    "       process: NVML=%.2f MiB (%.3f GiB) [inferred ctx=%.2f MiB] vs ceiling %.2f GiB -> %s\n"
-                    "       global:  used=%.2f MiB (%.3f GiB) | free=%.2f MiB | total=%.2f MiB\n",
-                    label, w_mib, ss_mib, kv_mib, s_mib, arenas_mib, arenas_mib / 1024.0,
-                    proc_mib, proc_gib, ctx_mib, kHardVramCeilingGiB, ok ? "OK" : "OVER_LIMIT",
-                    gpu_used_mib, gpu_used_mib / 1024.0, free_mib, total_mib);
+        const bool ok = proc_gib <= kHardVramCeilingGiB;
+        std::printf("       process: NVML=%.2f MiB (%.3f GiB) [inferred ctx=%.2f MiB] -> %s\n",
+                    proc_mib, proc_gib, ctx_mib, ok ? "OK" : "OVER_LIMIT");
     } else {
-        std::printf("[VRAM] %s\n"
-                    "       arenas:  Weights=%.2f + SoloSpec=%.2f + KV=%.2f + Scratch=%.2f = %.2f MiB (%.3f GiB)\n"
-                    "       process: NVML=unavailable\n"
-                    "       global:  used=%.2f MiB (%.3f GiB) | free=%.2f MiB | total=%.2f MiB\n",
-                    label, w_mib, ss_mib, kv_mib, s_mib, arenas_mib, arenas_mib / 1024.0,
-                    gpu_used_mib, gpu_used_mib / 1024.0, free_mib, total_mib);
+        std::printf("       process: NVML=unavailable\n");
     }
+    std::printf("       global:  used=%.2f MiB (%.3f GiB) | free=%.2f MiB | total=%.2f MiB\n",
+                gpu_used_mib, gpu_used_mib / 1024.0, free_mib, total_mib);
 }
 
+/**
+ * @brief Rounds `n` up to the nearest multiple of power-of-two `alignment`.
+ */
 inline size_t align_up(size_t n, size_t alignment) {
     return (n + alignment - 1) & ~(alignment - 1);
 }

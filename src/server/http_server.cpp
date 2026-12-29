@@ -4,7 +4,6 @@
 #include "json_constraint.hpp"
 #include "../common/cuda_utils.hpp"
 #include "../common/json_min.hpp"
-#include "../kernels/ops.cuh"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -44,90 +43,6 @@ std::string trim_hdr(std::string_view sv) {
     while (b < e && (sv[b] == ' ' || sv[b] == '\t' || sv[b] == '\r' || sv[b] == '\n')) ++b;
     while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) --e;
     return std::string(sv.substr(b, e - b));
-}
-
-int32_t sample_first_token_from_topk(
-    const int32_t* ids,
-    const float* vals,
-    int k,
-    const SamplingParams& samp,
-    int32_t exclude_id,
-    const std::vector<int32_t>* prompt_tokens
-) {
-    std::vector<int32_t> f_ids;
-    std::vector<float> f_vals;
-    f_ids.reserve(k);
-    f_vals.reserve(k);
-    const bool use_rep = (samp.repetition_penalty != 1.0f);
-    std::vector<uint8_t> seen;
-    if (use_rep && prompt_tokens) {
-        int32_t max_id = 0;
-        for (int i = 0; i < k; ++i) {
-            if (ids[i] < kTokBos && ids[i] > max_id) max_id = ids[i];
-        }
-        seen.assign(static_cast<size_t>(max_id) + 1, 0);
-        for (int32_t t : *prompt_tokens) {
-            if (t >= 0 && t <= max_id) seen[t] = 1;
-        }
-    }
-    for (int i = 0; i < k; ++i) {
-        if (ids[i] >= 0 && ids[i] != exclude_id) {
-            float v = vals[i];
-            if (use_rep && ids[i] < kTokBos && ids[i] < static_cast<int32_t>(seen.size()) && seen[ids[i]]) {
-                v = (v > 0.0f) ? (v / samp.repetition_penalty) : (v * samp.repetition_penalty);
-            }
-            f_ids.push_back(ids[i]);
-            f_vals.push_back(v);
-        }
-    }
-    if (f_ids.empty()) return ids[0];
-    if (use_rep && f_ids.size() > 1) {
-        std::vector<size_t> order(f_ids.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return f_vals[a] > f_vals[b];
-        });
-        std::vector<int32_t> s_ids(order.size());
-        std::vector<float> s_vals(order.size());
-        for (size_t i = 0; i < order.size(); ++i) {
-            s_ids[i] = f_ids[order[i]];
-            s_vals[i] = f_vals[order[i]];
-        }
-        f_ids.swap(s_ids);
-        f_vals.swap(s_vals);
-    }
-    if (samp.temperature <= 0.0f || f_ids.size() <= 1) return f_ids[0];
-    const int lim = std::min(static_cast<int>(f_ids.size()), std::max(1, samp.top_k));
-    float max_l = f_vals[0];
-    for (int i = 1; i < lim; ++i) max_l = std::max(max_l, f_vals[i]);
-    double sum = 0.0;
-    std::vector<double> probs(lim);
-    for (int i = 0; i < lim; ++i) {
-        probs[i] = std::exp(static_cast<double>(f_vals[i] - max_l) / std::max(static_cast<double>(samp.temperature), 1e-6));
-        sum += probs[i];
-    }
-    if (sum <= 0.0) return f_ids[0];
-    double cum = 0.0;
-    int keep = 0;
-    for (int i = 0; i < lim; ++i) {
-        probs[i] /= sum;
-        cum += probs[i];
-        ++keep;
-        if (samp.top_p < 1.0f && cum >= static_cast<double>(samp.top_p)) break;
-    }
-    double rsum = 0.0;
-    for (int i = 0; i < keep; ++i) rsum += probs[i];
-    uint64_t z = samp.seed + 0x9e3779b97f4a7c15ull;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-    z = z ^ (z >> 31);
-    double u = static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0) * rsum;
-    double acc = 0.0;
-    for (int i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (u < acc) return f_ids[i];
-    }
-    return f_ids[keep - 1];
 }
 
 struct ParsedHttpRequest {
@@ -314,7 +229,7 @@ json::Array tool_calls_to_json(const std::vector<ParsedToolCall>& tcs, bool stre
         obj["id"] = tcs[i].id;
         obj["type"] = "function";
         obj["function"] = std::move(fn);
-        arr.push_back(std::move(obj));
+        arr.emplace_back(std::move(obj));
     }
     return arr;
 }
@@ -503,10 +418,10 @@ void HttpServer::run() {
         throw std::runtime_error("listen() failed");
     }
 
-    std::printf("[Server] Listening on http://%s:%d (model=%s, vision=%s, profile=V%d/S%d/D%d)\n",
+    std::printf("[Server] Listening on http://%s:%d (model=%s, vision=%s, dflash2=ON, max_seq=%d, kv_dev_ctx=%d)\n",
                 cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str(),
-                vision_ ? "CPU-only" : "OFF",
-                cfg_.profile.V, cfg_.profile.S, cfg_.profile.D);
+                vision_ ? "EXL3-6bpw (0 VRAM)" : "OFF",
+                engine_.max_seq(), engine_.kv_dev_ctx());
     std::fflush(stdout);
 
     while (!stop_flag_.load(std::memory_order_relaxed)) {
@@ -595,6 +510,9 @@ void HttpServer::handle_client(int fd) {
             json::Object obj;
             obj["status"] = "ok";
             obj["vision"] = (vision_ != nullptr);
+            obj["dflash2"] = true;
+            obj["max_seq"] = static_cast<int64_t>(engine_.max_seq());
+            obj["kv_dev_ctx"] = static_cast<int64_t>(engine_.kv_dev_ctx());
             obj["prefix_cache_used_bytes"] = static_cast<int64_t>(ps.used_bytes);
             obj["prefix_cache_blocks"] = static_cast<int64_t>(ps.num_blocks);
             obj["prefix_cache_snapshots"] = static_cast<int64_t>(ps.num_snapshots);
@@ -658,7 +576,7 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
     SamplingParams samp;
     samp.temperature = 1.0f;
     samp.top_p = 0.95f;
-    samp.top_k = 64;
+    samp.top_k = 0;
     samp.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     std::vector<std::string> stop_seqs;
     size_t max_stop_len = 0;
@@ -702,10 +620,7 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
             samp.top_p = static_cast<float>(req_json.at("top_p").as_double());
         }
         if (req_json.contains("top_k") && req_json.at("top_k").is_number()) {
-            samp.top_k = static_cast<int>(req_json.at("top_k").as_i64());
-        }
-        if (samp.top_k <= 0 || samp.top_k > 64) {
-            samp.top_k = 64;
+            samp.top_k = std::max(0, static_cast<int>(req_json.at("top_k").as_i64()));
         }
         if (req_json.contains("seed") && req_json.at("seed").is_number()) {
             samp.seed = static_cast<uint64_t>(req_json.at("seed").as_i64());
@@ -821,7 +736,7 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
     const int64_t prompt_len64 = static_cast<int64_t>(rendered.tokens.size());
     if (prompt_len64 <= 0 ||
         max_tokens_req > static_cast<int64_t>(engine_.max_seq()) ||
-        prompt_len64 + max_tokens_req + static_cast<int64_t>(cfg_.profile.packed_rows()) >
+        prompt_len64 + max_tokens_req + static_cast<int64_t>(kMaxVer) >
             static_cast<int64_t>(engine_.max_seq())) {
         send_err(400, "Bad Request", "Prompt + max_tokens exceeds max context " + std::to_string(engine_.max_seq()));
         return;
@@ -870,65 +785,6 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
         std::vector<std::shared_ptr<const EncodedImage>> enc_images(raw_image_bytes.size());
         std::vector<uint8_t> img_encoded(raw_image_bytes.size(), 0);
 
-        auto encode_missing_images = [&](int hit_len) -> bool {
-            for (size_t ri = 0; ri < rendered.image_refs.size(); ++ri) {
-                const auto& ref = rendered.image_refs[ri];
-                const auto& sp = full_spans[ri];
-                if (sp.token_offset + sp.n_tokens <= hit_len) continue;
-                const int idx = ref.image_index;
-                if (img_encoded[idx]) continue;
-                if (client_disconnected(fd) || !maybe_send_keepalive()) return false;
-                auto t_enc0 = std::chrono::high_resolution_clock::now();
-                bool from_cache = false;
-                enc_images[idx] = vision_->encode_image_bytes(
-                    raw_image_bytes[idx].data(), raw_image_bytes[idx].size(), &from_cache);
-                std::vector<uint8_t>().swap(raw_image_bytes[idx]);
-                const double enc_wall_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::high_resolution_clock::now() - t_enc0).count();
-                img_encoded[idx] = 1;
-                const EncodedImage& ei = *enc_images[idx];
-                std::printf("[Vision] Encoded %dx%d -> %dx%d (%d tok, pre_rms=%.3f, post_rms=%.4f, %.1f ms%s)\n",
-                            ei.orig_w, ei.orig_h, ei.preproc_w, ei.preproc_h,
-                            ei.n_tokens, ei.pre_norm_rms, ei.post_norm_rms, enc_wall_ms,
-                            from_cache ? ", cached" : "");
-                std::fflush(stdout);
-                if (!maybe_send_keepalive()) return false;
-            }
-            return true;
-        };
-
-        auto has_unencoded_images_after = [&](int hit_len) -> bool {
-            for (size_t ri = 0; ri < rendered.image_refs.size(); ++ri) {
-                const auto& sp = full_spans[ri];
-                if (sp.token_offset + sp.n_tokens > hit_len && !img_encoded[rendered.image_refs[ri].image_index]) {
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        if (!rendered.image_refs.empty()) {
-            int vram_est = 0;
-            {
-                std::lock_guard<std::mutex> peek_lock(gpu_mutex_);
-                if (vram_state_.committed_len > 0 && vram_state_.committed_len <= prompt_len - 1 &&
-                    engine_.committed_len() == vram_state_.committed_len) {
-                    Hash128 req_h{};
-                    compute_prefix_hashes(rendered.tokens, full_spans, vram_state_.committed_len, &req_h);
-                    if (req_h == vram_state_.full_hash) {
-                        vram_est = vram_state_.committed_len;
-                    }
-                }
-            }
-            const int cache_est = prefix_cache_.peek_best_prefix_len(rendered.tokens, full_spans);
-            const int est_hit = std::max(vram_est, cache_est);
-            if (!encode_missing_images(est_hit)) {
-                std::printf("[Req %lu] Vision encoding cancelled (client disconnected)\n", static_cast<unsigned long>(rid));
-                std::fflush(stdout);
-                return;
-            }
-        }
-
         std::unique_lock<std::mutex> lock(gpu_mutex_);
         struct VramDirtyGuard {
             LiveVramState& vs;
@@ -943,63 +799,72 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
         bool hit_in_vram = false;
         bool hit_from_disk = false;
 
-        while (true) {
-            cache_hit_tokens = 0;
-            restore_ms = 0.0;
-            hit_in_vram = false;
-            hit_from_disk = false;
-
-            int vram_hit = 0;
-            if (vram_state_.committed_len > 0 && vram_state_.committed_len <= prompt_len - 1 &&
-                engine_.committed_len() == vram_state_.committed_len) {
-                Hash128 req_h{};
-                compute_prefix_hashes(rendered.tokens, full_spans, vram_state_.committed_len, &req_h);
-                if (req_h == vram_state_.full_hash) {
-                    vram_hit = vram_state_.committed_len;
-                }
+        int vram_hit = 0;
+        if (vram_state_.committed_len > 0 && vram_state_.committed_len <= prompt_len - 1 &&
+            engine_.committed_len() == vram_state_.committed_len) {
+            Hash128 req_h{};
+            compute_prefix_hashes(rendered.tokens, full_spans, vram_state_.committed_len, &req_h);
+            if (req_h == vram_state_.full_hash) {
+                vram_hit = vram_state_.committed_len;
             }
-            const int peek_hit = prefix_cache_.peek_best_prefix_len(rendered.tokens, full_spans);
-            const bool use_vram = (vram_hit > 0 && vram_hit >= peek_hit);
-            const int target_hit = use_vram ? vram_hit : peek_hit;
+        }
+        const int peek_hit = prefix_cache_.peek_best_prefix_len(rendered.tokens, full_spans);
+        const bool use_vram = (vram_hit > 0 && vram_hit >= peek_hit);
 
-            if (!rendered.image_refs.empty() && has_unencoded_images_after(target_hit)) {
-                vram_guard.dirty = false;
-                lock.unlock();
-                if (!encode_missing_images(target_hit)) {
+        if (use_vram) {
+            cache_hit_tokens = vram_hit;
+            hit_in_vram = true;
+        } else {
+            vram_state_.clear();
+            vram_guard.dirty = true;
+            PrefixRestoreResult rr = prefix_cache_.restore_best_prefix(engine_, rendered.tokens, full_spans);
+            cache_hit_tokens = rr.restored_len;
+            restore_ms = rr.restore_ms;
+            hit_from_disk = rr.from_disk;
+            if (cache_hit_tokens == 0) {
+                engine_.reset_kv();
+            }
+        }
+
+        if (!rendered.image_refs.empty()) {
+            bool synced_overlay = false;
+            for (size_t ri = 0; ri < rendered.image_refs.size(); ++ri) {
+                const auto& ref = rendered.image_refs[ri];
+                const auto& sp = full_spans[ri];
+                if (sp.token_offset + sp.n_tokens <= cache_hit_tokens) continue;
+                const int idx = ref.image_index;
+                if (img_encoded[idx]) continue;
+                if (client_disconnected(fd) || !maybe_send_keepalive()) {
                     std::printf("[Req %lu] Vision encoding cancelled (client disconnected)\n", static_cast<unsigned long>(rid));
                     std::fflush(stdout);
                     return;
                 }
-                lock.lock();
-                continue;
-            }
-
-            if (use_vram) {
-                cache_hit_tokens = vram_hit;
-                hit_in_vram = true;
-            } else {
-                vram_state_.clear();
-                vram_guard.dirty = true;
-                PrefixRestoreResult rr = prefix_cache_.restore_best_prefix(engine_, rendered.tokens, full_spans);
-                cache_hit_tokens = rr.restored_len;
-                restore_ms = rr.restore_ms;
-                hit_from_disk = rr.from_disk;
-                if (cache_hit_tokens == 0) {
-                    engine_.reset_kv();
-                }
-                if (!rendered.image_refs.empty() && has_unencoded_images_after(cache_hit_tokens)) {
-                    vram_guard.dirty = false;
-                    lock.unlock();
-                    if (!encode_missing_images(cache_hit_tokens)) {
-                        std::printf("[Req %lu] Vision encoding cancelled (client disconnected)\n", static_cast<unsigned long>(rid));
-                        std::fflush(stdout);
-                        return;
+                auto t_enc0 = std::chrono::high_resolution_clock::now();
+                bool from_cache = false;
+                if (auto cached = vision_->lookup_cached(raw_image_bytes[idx].data(), raw_image_bytes[idx].size())) {
+                    enc_images[idx] = std::move(cached);
+                    from_cache = true;
+                } else {
+                    if (!synced_overlay) {
+                        engine_.sync_stream();
+                        synced_overlay = true;
                     }
-                    lock.lock();
-                    continue;
+                    enc_images[idx] = vision_->encode_image_bytes(
+                        raw_image_bytes[idx].data(), raw_image_bytes[idx].size(),
+                        engine_.vision_scratch_pools(),
+                        engine_.stream(), &from_cache);
                 }
+                std::vector<uint8_t>().swap(raw_image_bytes[idx]);
+                const double enc_wall_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - t_enc0).count();
+                img_encoded[idx] = 1;
+                const EncodedImage& ei = *enc_images[idx];
+                std::printf("[Vision] Encoded %dx%d -> %dx%d (%d tok, %.1f ms%s)\n",
+                            ei.orig_w, ei.orig_h, ei.preproc_w, ei.preproc_h,
+                            ei.n_tokens, enc_wall_ms, from_cache ? ", cached" : "");
+                std::fflush(stdout);
+                if (!maybe_send_keepalive()) return;
             }
-            break;
         }
 
         for (auto& b : raw_image_bytes) {
@@ -1028,31 +893,24 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
 
         vram_guard.dirty = true;
 
-        const bool need_topk_first = (samp.temperature > 0.0f) || (samp.repetition_penalty != 1.0f);
-        int32_t topk_ids_first[ops::kMaxTopK]{};
-        float topk_vals_first[ops::kMaxTopK]{};
         auto cancel_prefill = [fd, &maybe_send_keepalive]() -> bool {
             if (client_disconnected(fd)) return true;
             if (!maybe_send_keepalive()) return true;
             return false;
         };
-        int32_t first_tok = engine_.prefill(
-            suffix_tokens, suffix_spans, need_topk_first ? ops::kMaxTopK : 0,
-            need_topk_first ? topk_ids_first : nullptr,
-            need_topk_first ? topk_vals_first : nullptr,
-            cancel_prefill);
+        auto t_pref0 = std::chrono::high_resolution_clock::now();
+        int32_t first_tok = engine_.prefill(suffix_tokens, suffix_spans, cancel_prefill);
+        const double prefill_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t_pref0).count();
+        const double prefill_tps = (prefill_ms > 0.0)
+            ? (static_cast<double>(suffix_tokens.size()) * 1000.0 / prefill_ms)
+            : 0.0;
         std::vector<ImageSpan>().swap(suffix_spans);
         std::vector<std::shared_ptr<const EncodedImage>>().swap(enc_images);
         if (first_tok == -2) {
             std::printf("[Req %lu] Prefill cancelled (client disconnected)\n", static_cast<unsigned long>(rid));
             std::fflush(stdout);
             return;
-        }
-        if (need_topk_first) {
-            const int32_t excl_mask = engine_.has_solospec() ? engine_.solospec().mask_token_id : -1;
-            first_tok = sample_first_token_from_topk(
-                topk_ids_first, topk_vals_first, ops::kMaxTopK,
-                samp, excl_mask, &rendered.tokens);
         }
 
         PrefixCache::DiskPersistTask prefill_disk_task;
@@ -1188,9 +1046,8 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
             return emit_delta(d);
         };
 
-        SoloSpecResult sres = generate_solospec(
-            engine_, first_tok, max_tokens, cfg_.profile, samp,
-            cfg_.use_graph, on_token, json_ctrl.get(), &rendered.tokens);
+        SpecDecodeResult sres = generate_speculative(
+            engine_, first_tok, max_tokens, samp, on_token, json_ctrl.get(), &rendered.tokens);
 
         if (client_alive && !hit_user_stop) {
             AtemDelta tail = json_ctrl ? json_ctrl->finish() : stream_parser.finish();
@@ -1228,9 +1085,12 @@ void HttpServer::handle_chat_completions(int fd, std::string body) {
 
         json::Object timing;
         timing["ttft_ms"] = ttft_ms;
+        timing["prefill_ms"] = prefill_ms;
+        timing["prefill_tok_per_s"] = prefill_tps;
         timing["restore_ms"] = restore_ms;
         timing["cache_source"] = hit_in_vram ? "vram" : (cache_hit_tokens > 0 ? (hit_from_disk ? "ssd" : "ddr5") : "miss");
         timing["decode_tok_per_s"] = sres.tok_per_s;
+        timing["ms_per_step"] = sres.ms_per_step;
         timing["mean_accept"] = sres.mean_accept;
 
         if (stream) {

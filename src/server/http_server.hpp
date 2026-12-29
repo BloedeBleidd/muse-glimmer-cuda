@@ -2,7 +2,7 @@
 
 #include "../engine/model.hpp"
 #include "../engine/prefix_cache.hpp"
-#include "../engine/solospec.hpp"
+#include "../engine/speculative.hpp"
 #include "../tokenizer/tokenizer.hpp"
 #include "../vision/vision_encoder.hpp"
 
@@ -20,8 +20,6 @@ struct ServerConfig {
     int port = 8080;
     std::string model_id = "muse-glimmer-1.5-30b";
     std::string current_date;
-    SoloSpecProfile profile{6, 2, 8, false};
-    bool use_graph = true;
     int default_max_tokens = 4096;
 };
 
@@ -32,8 +30,8 @@ public:
      * @param engine Initialized inference engine shared behind an internal GPU mutex.
      * @param prefix_cache Tiered DDR5/SSD LRU prefix cache used across requests.
      * @param tokenizer Loaded tokenizer matching the model.
-     * @param vision Optional CPU vision encoder, or nullptr to reject image inputs.
-     * @param cfg Server bind address, model ID, SoloSpec profile, and runtime defaults.
+     * @param vision Optional zero-VRAM GPU vision encoder, or nullptr to reject image inputs.
+     * @param cfg Server bind address, model ID, and runtime defaults.
      */
     HttpServer(
         MuseGlimmerEngine& engine,

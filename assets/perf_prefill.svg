@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 580" width="1040" height="580" role="img" aria-label="Prefill Throughput vs. Context Length (0 to 512K, shifted-log scale)">
+  <defs>
+    <style>
+      .sans { font-family: 'Liberation Sans', 'DejaVu Sans', 'Segoe UI', Arial, sans-serif; }
+      .mono { font-family: 'DejaVu Sans Mono', 'Liberation Mono', ui-monospace, monospace; }
+    </style>
+    <linearGradient id="vram-zone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2ea043" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#2ea043" stop-opacity="0.015"/>
+    </linearGradient>
+    <linearGradient id="pcie-zone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#388bfd" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#388bfd" stop-opacity="0.015"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1040" height="580" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="28" y="34" class="sans" font-size="18.5" font-weight="700" fill="#f0f6fc">Prefill Throughput vs. Context Length (0 → 512K, shifted-log scale)</text>
+  <text x="28" y="54" class="sans" font-size="11.3" fill="#8b949e">RTX 5070 Ti 16 GB (sm_120a, 300 W TDP) · EXL3 HQ-4.00bpw · 1-Pass INT8 Wide Prefill (kWideM=256) · 3× Averaged</text>
+  <rect x="28" y="65" width="984" height="46" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <line x1="44" y1="81" x2="70" y2="81" stroke="#3fb950" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="57" cy="81" r="3.3" fill="#161b22" stroke="#3fb950" stroke-width="1.8"/>
+  <text x="79" y="85" class="sans" font-size="10.8" font-weight="600" fill="#e6edf3">Cold Full Prompt (0 → X from empty KV; 3-run avg at 1K–16K)</text>
+  <line x1="534" y1="81" x2="560" y2="81" stroke="#39c5cf" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="547" cy="81" r="3.3" fill="#161b22" stroke="#39c5cf" stroke-width="1.8"/>
+  <text x="569" y="85" class="sans" font-size="10.8" font-weight="600" fill="#e6edf3">Active Append (+4K exact tok, 3-run avg; +1K–16K ±2%)</text>
+  <line x1="44" y1="100" x2="70" y2="100" stroke="#d29922" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="57" cy="100" r="3.3" fill="#161b22" stroke="#d29922" stroke-width="1.8"/>
+  <text x="79" y="104" class="sans" font-size="10.8" font-weight="600" fill="#e6edf3">Single Wide Chunk (+256 exact tok, 3-run avg)</text>
+  <line x1="534" y1="100" x2="560" y2="100" stroke="#a371f7" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="547" cy="100" r="3.3" fill="#161b22" stroke="#a371f7" stroke-width="1.8"/>
+  <text x="569" y="104" class="sans" font-size="10.8" font-weight="600" fill="#e6edf3">Short Chat Follow-up (+64 exact tok, 3-run avg)</text>
+  <rect x="82.00" y="122.00" width="422.00" height="376.00" fill="url(#vram-zone)"/>
+  <rect x="504.00" y="122.00" width="422.00" height="376.00" fill="url(#pcie-zone)"/>
+  <line x1="82.00" y1="498.00" x2="926.00" y2="498.00" stroke="#30363d" stroke-width="1.2"/>
+  <text x="72.00" y="502.00" text-anchor="end" class="mono" font-size="10.5" fill="#8b949e">0</text>
+  <line x1="82.00" y1="422.80" x2="926.00" y2="422.80" stroke="#21262d" stroke-width="1"/>
+  <text x="72.00" y="426.80" text-anchor="end" class="mono" font-size="10.5" fill="#8b949e">800</text>
+  <line x1="82.00" y1="347.60" x2="926.00" y2="347.60" stroke="#21262d" stroke-width="1"/>
+  <text x="72.00" y="351.60" text-anchor="end" class="mono" font-size="10.5" fill="#8b949e">1 600</text>
+  <line x1="82.00" y1="272.40" x2="926.00" y2="272.40" stroke="#21262d" stroke-width="1"/>
+  <text x="72.00" y="276.40" text-anchor="end" class="mono" font-size="10.5" fill="#8b949e">2 400</text>
+  <line x1="82.00" y1="197.20" x2="926.00" y2="197.20" stroke="#21262d" stroke-width="1"/>
+  <text x="72.00" y="201.20" text-anchor="end" class="mono" font-size="10.5" fill="#8b949e">3 200</text>
+  <line x1="82.00" y1="122.00" x2="926.00" y2="122.00" stroke="#21262d" stroke-width="1"/>
+  <text x="72.00" y="126.00" text-anchor="end" class="mono" font-size="10.5" fill="#8b949e">4 000</text>
+  <line x1="82.00" y1="122.00" x2="82.00" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="82.00" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">0</text>
+  <line x1="167.71" y1="122.00" x2="167.71" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="167.71" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">16K</text>
+  <line x1="237.75" y1="122.00" x2="237.75" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="237.75" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">32K</text>
+  <line x1="348.25" y1="122.00" x2="348.25" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="348.25" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">64K</text>
+  <line x1="504.00" y1="122.00" x2="504.00" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="504.00" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#79c0ff">128K</text>
+  <line x1="614.50" y1="122.00" x2="614.50" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="614.50" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">192K</text>
+  <line x1="700.22" y1="122.00" x2="700.22" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="700.22" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">256K</text>
+  <line x1="829.46" y1="122.00" x2="829.46" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="829.46" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">384K</text>
+  <line x1="926.00" y1="122.00" x2="926.00" y2="498.00" stroke="#21262d" stroke-width="1"/>
+  <text x="926.00" y="518.00" text-anchor="middle" class="mono" font-size="10.5" font-weight="400" fill="#8b949e">512K</text>
+  <line x1="504.00" y1="122.00" x2="504.00" y2="498.00" stroke="#58a6ff" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.9"/>
+  <rect x="82.00" y="122.00" width="844.00" height="376.00" fill="none" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="94.00" y="130.00" width="174" height="20" rx="10" fill="#0f2418" stroke="#2ea043" stroke-width="0.9"/>
+  <text x="181.00" y="143.50" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#7ee787">GDDR7 VRAM (0–128K)</text>
+  <rect x="516.00" y="130.00" width="222" height="20" rx="10" fill="#101d2e" stroke="#388bfd" stroke-width="0.9"/>
+  <text x="627.00" y="143.50" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#79c0ff">PCIe 5.0 ×16 Hybrid (128K–512K)</text>
+  <path d="M 87.96 176.25 C 114.54 178.09, 141.13 182.36, 167.71 187.21 C 191.06 191.46, 214.40 200.11, 237.75 205.78 C 274.58 214.73, 311.42 221.54, 348.25 230.21 C 397.47 241.80, 446.69 254.80, 495.91 267.66 C 564.01 285.45, 632.12 305.20, 700.22 322.89 C 771.87 341.50, 843.53 359.44, 915.18 376.58" fill="none" stroke="#3fb950" stroke-width="5.6" opacity="0.14" stroke-linecap="round"/>
+  <path d="M 87.96 176.25 C 114.54 178.09, 141.13 182.36, 167.71 187.21 C 191.06 191.46, 214.40 200.11, 237.75 205.78 C 274.58 214.73, 311.42 221.54, 348.25 230.21 C 397.47 241.80, 446.69 254.80, 495.91 267.66 C 564.01 285.45, 632.12 305.20, 700.22 322.89 C 771.87 341.50, 843.53 359.44, 915.18 376.58" fill="none" stroke="#3fb950" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="87.96" cy="176.25" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <text x="89.96" y="166.25" text-anchor="start" class="mono" font-size="9.2" font-weight="700" fill="#3fb950" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">3 423</text>
+  <circle cx="167.71" cy="187.21" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <text x="167.71" y="177.21" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#3fb950" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">3 306</text>
+  <circle cx="237.75" cy="205.78" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <text x="237.75" y="195.78" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#3fb950" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">3 109</text>
+  <circle cx="348.25" cy="230.21" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <text x="348.25" y="220.21" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#3fb950" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 849</text>
+  <circle cx="495.91" cy="267.66" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <text x="491.91" y="257.66" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#3fb950" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 450</text>
+  <circle cx="700.22" cy="322.89" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <text x="700.22" y="312.89" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#3fb950" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">1 863</text>
+  <circle cx="915.18" cy="376.58" r="3.9" fill="#0d1117" stroke="#3fb950" stroke-width="2.0"/>
+  <line x1="921.08" y1="376.58" x2="934.00" y2="376.58" stroke="#3fb950" stroke-width="1" opacity="0.6"/>
+  <text x="938.00" y="380.38" class="mono" font-size="10.2" font-weight="700" fill="#3fb950">1 292 tok/s</text>
+  <path d="M 87.96 182.13 C 114.54 191.76, 141.13 201.33, 167.71 210.85 C 191.06 219.20, 214.40 227.54, 237.75 235.78 C 274.58 248.78, 311.42 261.89, 348.25 274.39 C 397.47 291.09, 446.69 307.97, 495.91 322.94 C 564.01 343.66, 632.12 364.08, 700.22 380.30 C 771.87 397.37, 843.53 412.62, 915.18 424.68" fill="none" stroke="#39c5cf" stroke-width="5.6" opacity="0.14" stroke-linecap="round"/>
+  <path d="M 87.96 182.13 C 114.54 191.76, 141.13 201.33, 167.71 210.85 C 191.06 219.20, 214.40 227.54, 237.75 235.78 C 274.58 248.78, 311.42 261.89, 348.25 274.39 C 397.47 291.09, 446.69 307.97, 495.91 322.94 C 564.01 343.66, 632.12 364.08, 700.22 380.30 C 771.87 397.37, 843.53 412.62, 915.18 424.68" fill="none" stroke="#39c5cf" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="87.96" cy="182.13" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <text x="89.96" y="198.13" text-anchor="start" class="mono" font-size="9.2" font-weight="700" fill="#39c5cf" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">3 360</text>
+  <circle cx="167.71" cy="210.85" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <text x="167.71" y="226.85" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#39c5cf" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">3 055</text>
+  <circle cx="237.75" cy="235.78" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <text x="237.75" y="251.78" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#39c5cf" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 790</text>
+  <circle cx="348.25" cy="274.39" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <text x="348.25" y="264.39" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#39c5cf" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 379</text>
+  <circle cx="495.91" cy="322.94" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <text x="491.91" y="312.94" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#39c5cf" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">1 862</text>
+  <circle cx="700.22" cy="380.30" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <text x="700.22" y="370.30" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#39c5cf" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">1 252</text>
+  <circle cx="915.18" cy="424.68" r="3.9" fill="#0d1117" stroke="#39c5cf" stroke-width="2.0"/>
+  <polyline points="921.08,424.68 928.00,424.68 934.00,419.18" fill="none" stroke="#39c5cf" stroke-width="1" opacity="0.6"/>
+  <text x="938.00" y="422.98" class="mono" font-size="10.2" font-weight="700" fill="#39c5cf">780 tok/s</text>
+  <path d="M 87.96 226.54 C 114.54 237.02, 141.13 246.47, 167.71 254.62 C 191.06 261.77, 214.40 267.32, 237.75 273.72 C 274.58 283.81, 311.42 294.23, 348.25 304.15 C 397.47 317.41, 446.69 330.68, 495.91 342.99 C 564.01 360.03, 632.12 377.18, 700.22 391.44 C 771.87 406.45, 843.53 420.10, 915.18 431.67" fill="none" stroke="#d29922" stroke-width="5.6" opacity="0.14" stroke-linecap="round"/>
+  <path d="M 87.96 226.54 C 114.54 237.02, 141.13 246.47, 167.71 254.62 C 191.06 261.77, 214.40 267.32, 237.75 273.72 C 274.58 283.81, 311.42 294.23, 348.25 304.15 C 397.47 317.41, 446.69 330.68, 495.91 342.99 C 564.01 360.03, 632.12 377.18, 700.22 391.44 C 771.87 406.45, 843.53 420.10, 915.18 431.67" fill="none" stroke="#d29922" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="87.96" cy="226.54" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <text x="89.96" y="242.54" text-anchor="start" class="mono" font-size="9.2" font-weight="700" fill="#d29922" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 888</text>
+  <circle cx="167.71" cy="254.62" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <text x="167.71" y="270.62" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#d29922" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 589</text>
+  <circle cx="237.75" cy="273.72" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <text x="237.75" y="289.72" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#d29922" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 386</text>
+  <circle cx="348.25" cy="304.15" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <text x="348.25" y="320.15" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#d29922" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">2 062</text>
+  <circle cx="495.91" cy="342.99" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <text x="491.91" y="358.99" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#d29922" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">1 649</text>
+  <circle cx="700.22" cy="391.44" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <text x="700.22" y="407.44" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#d29922" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">1 134</text>
+  <circle cx="915.18" cy="431.67" r="3.9" fill="#0d1117" stroke="#d29922" stroke-width="2.0"/>
+  <polyline points="921.08,431.67 928.00,431.67 934.00,438.67" fill="none" stroke="#d29922" stroke-width="1" opacity="0.6"/>
+  <text x="938.00" y="442.47" class="mono" font-size="10.2" font-weight="700" fill="#d29922">706 tok/s</text>
+  <path d="M 87.96 403.56 C 114.54 408.49, 141.13 412.84, 167.71 416.41 C 191.06 419.54, 214.40 421.86, 237.75 424.49 C 274.58 428.64, 311.42 432.79, 348.25 436.61 C 397.47 441.71, 446.69 446.71, 495.91 451.06 C 564.01 457.07, 632.12 462.80, 700.22 467.35 C 771.87 472.13, 843.53 476.38, 915.18 479.65" fill="none" stroke="#a371f7" stroke-width="5.6" opacity="0.14" stroke-linecap="round"/>
+  <path d="M 87.96 403.56 C 114.54 408.49, 141.13 412.84, 167.71 416.41 C 191.06 419.54, 214.40 421.86, 237.75 424.49 C 274.58 428.64, 311.42 432.79, 348.25 436.61 C 397.47 441.71, 446.69 446.71, 495.91 451.06 C 564.01 457.07, 632.12 462.80, 700.22 467.35 C 771.87 472.13, 843.53 476.38, 915.18 479.65" fill="none" stroke="#a371f7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="87.96" cy="403.56" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <text x="89.96" y="393.56" text-anchor="start" class="mono" font-size="9.2" font-weight="700" fill="#a371f7" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">1 005</text>
+  <circle cx="167.71" cy="416.41" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <text x="167.71" y="406.41" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#a371f7" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">868</text>
+  <circle cx="237.75" cy="424.49" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <text x="237.75" y="414.49" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#a371f7" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">782</text>
+  <circle cx="348.25" cy="436.61" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <text x="348.25" y="426.61" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#a371f7" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">653</text>
+  <circle cx="495.91" cy="451.06" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <text x="491.91" y="441.06" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#a371f7" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">499</text>
+  <circle cx="700.22" cy="467.35" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <text x="700.22" y="457.35" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#a371f7" stroke="#0d1117" stroke-width="3.2" paint-order="stroke">326</text>
+  <circle cx="915.18" cy="479.65" r="3.9" fill="#0d1117" stroke="#a371f7" stroke-width="2.0"/>
+  <line x1="921.08" y1="479.65" x2="934.00" y2="479.65" stroke="#a371f7" stroke-width="1" opacity="0.6"/>
+  <text x="938.00" y="483.45" class="mono" font-size="10.2" font-weight="700" fill="#a371f7">195 tok/s</text>
+  <text x="504.00" y="544" text-anchor="middle" class="sans" font-size="11.8" font-weight="600" fill="#c9d1d9">Starting Context Length X (tokens, log₂(1 + X/64K) scale — 128K boundary centered at 50%)</text>
+  <text x="24" y="310.00" text-anchor="middle" transform="rotate(-90 24 310.00)" class="sans" font-size="11.8" font-weight="600" fill="#c9d1d9">Prefill Throughput (tok/s)</text>
+  <text x="28" y="566" class="sans" font-size="9.6" fill="#8b949e">Timed strictly around engine.prefill() with live PrefixCache hits (3 repeats per point, &lt;0.2% variance). Points measured at 1K, 16K, 32K, 64K, 124K, 256K, 496K.</text>
+</svg>

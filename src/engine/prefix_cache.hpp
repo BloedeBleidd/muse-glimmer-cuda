@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
 
@@ -78,7 +77,6 @@ uint64_t compute_model_fingerprint(const std::string& model_dir, const MuseGlimm
 class PrefixCache {
 public:
     static constexpr int kBlockTokens = 512;
-    static constexpr int kPagesPerBlock = kBlockTokens / kv::kPageSize;
     static constexpr size_t kDmaBufBytes = size_t(32) * 1024 * 1024;
 
     /**
@@ -100,10 +98,7 @@ public:
     PrefixCache& operator=(const PrefixCache&) = delete;
 
     /**
-     * @brief Computes the longest cached prefix length strictly shorter than `tokens.size()` without mutating GPU or cache state.
-     * @param tokens Prompt token sequence.
-     * @param image_spans Image spans aligned with `tokens` for collision-free matching.
-     * @return Matched prefix length in tokens (`0` if no cached snapshot matches).
+     * @brief Computes the longest cached prefix length strictly shorter than `tokens.size()` without mutating state.
      */
     int peek_best_prefix_len(
         const std::vector<int32_t>& tokens,
@@ -112,10 +107,6 @@ public:
 
     /**
      * @brief Restores the longest matching cached prefix from RAM or SSD strictly shorter than `tokens.size()`.
-     * @param engine Target engine whose GPU KV pools and `committed_len()` are updated on hit.
-     * @param tokens Prompt token sequence; leaves at least one suffix token for logit computation.
-     * @param image_spans Image spans aligned with `tokens` for collision-free matching.
-     * @return Restored length, block count, tier flags, and transfer latency in milliseconds.
      */
     PrefixRestoreResult restore_best_prefix(
         MuseGlimmerEngine& engine,
@@ -139,15 +130,7 @@ public:
     };
 
     /**
-     * @brief Saves uncached 512-token global KV blocks and optionally a 1:1 SWA snapshot into RAM and stages SSD persistence.
-     * @param engine Source engine whose committed KV cache is copied via pinned async DMA.
-     * @param tokens Token sequence with `tokens.size() >= engine.committed_len()`.
-     * @param image_spans Image spans aligned with `tokens`.
-     * @param save_swa_snapshot If true, stores the SWA ring and partial global tail in RAM.
-     * @param persist_swa_to_disk If true and L3 SSD tier is enabled, stages the SWA snapshot for disk write.
-     * @param persist_blocks_to_disk If true and L3 SSD tier is enabled, stages global blocks for disk write.
-     * @param out_task Optional output receiving staged disk writes to be flushed later via `persist_staged()`.
-     * @return Elapsed RAM staging time in milliseconds.
+     * @brief Saves uncached 512-token Q4_0 global blocks and SWA + DFlash-2 snapshots into RAM and stages SSD writes.
      */
     double stage_save_state(
         MuseGlimmerEngine& engine,
@@ -161,19 +144,11 @@ public:
 
     /**
      * @brief Flushes a staged disk persistence batch to the L3 SSD tier without blocking GPU inference.
-     * @param task Staged persistence batch produced by `stage_save_state()`.
      */
     void persist_staged(DiskPersistTask&& task);
 
     /**
-     * @brief Saves uncached 512-token global KV blocks and optionally a 1:1 SWA snapshot at `engine.committed_len()`.
-     * @param engine Source engine whose committed KV cache is copied via pinned async DMA.
-     * @param tokens Token sequence with `tokens.size() >= engine.committed_len()`.
-     * @param image_spans Image spans aligned with `tokens`.
-     * @param save_swa_snapshot If true, stores the SWA ring and partial global tail in RAM.
-     * @param persist_swa_to_disk If true and L3 SSD tier is enabled, writes the SWA snapshot to disk.
-     * @param persist_blocks_to_disk If true and L3 SSD tier is enabled, writes global blocks to disk.
-     * @return Elapsed save time in milliseconds.
+     * @brief Saves uncached 512-token global blocks and optional SWA + DFlash-2 snapshot to RAM and SSD synchronously.
      */
     double save_state(
         MuseGlimmerEngine& engine,
@@ -185,31 +160,29 @@ public:
     );
 
     /**
-     * @brief Persists any RAM-resident blocks and SWA snapshots not yet present in the L3 SSD tier.
+     * @brief Persists any RAM-resident blocks and snapshots not yet present in the L3 SSD tier.
      */
     void flush_to_disk();
 
     /**
-     * @brief Evicts all cached blocks and SWA snapshots from RAM and SSD and resets counters.
+     * @brief Evicts all cached blocks and snapshots from RAM and SSD and resets counters.
      */
     void clear();
 
     /**
      * @brief Returns a lock-free snapshot of RAM/SSD cache usage and hit/miss/eviction counters.
-     * @return Current cache statistics safe to read concurrently with GPU operations.
      */
     PrefixCacheStats stats() const;
 
     /**
-     * @brief Returns the byte size of one cached 512-token global KV block.
+     * @brief Returns the byte size of one cached 512-token Q4_0 global KV block.
      */
     static size_t global_block_bytes();
 
     /**
-     * @brief Returns the byte size of one SWA ring snapshot plus `tail_pages` global tail pages.
-     * @param tail_pages Number of partial global KV pages after the last full 512-token block.
+     * @brief Returns the byte size of one SWA + partial global tail + optional DFlash-2 KV snapshot.
      */
-    static size_t swa_snapshot_bytes(int tail_pages);
+    static size_t swa_snapshot_bytes(int tail_toks, size_t df_kv_bytes = 0);
 
 private:
     struct RawBuffer {
@@ -245,14 +218,9 @@ private:
             if (n == sz && (n == 0 || ptr != nullptr)) return;
             reset();
             if (n == 0) return;
-            constexpr size_t kHugePage = size_t(2) * 1024 * 1024;
-            const size_t align = (n >= kHugePage) ? kHugePage : 64;
             void* p = nullptr;
-            if (posix_memalign(&p, align, n) != 0 || !p) {
+            if (posix_memalign(&p, 64, n) != 0 || !p) {
                 throw std::bad_alloc();
-            }
-            if (n >= kHugePage) {
-                (void)madvise(p, n, MADV_HUGEPAGE);
             }
             ptr = static_cast<uint8_t*>(p);
             sz = n;
@@ -284,10 +252,13 @@ private:
     struct SwaSnapPayload {
         RawBuffer swa_ring;
         RawBuffer tail_global;
+        RawBuffer df_kv;
     };
     struct SwaSnapshot {
         SnapKey key{};
-        int tail_pages = 0;
+        int tail_toks = 0;
+        int32_t df_min_pos = 0;
+        size_t df_kv_bytes = 0;
         std::shared_ptr<const SwaSnapPayload> payload;
         size_t bytes = 0;
         uint64_t last_used = 0;
@@ -303,7 +274,9 @@ private:
     struct DiskSnapEntry {
         std::string path;
         size_t bytes = 0;
-        int tail_pages = 0;
+        int tail_toks = 0;
+        int32_t df_min_pos = 0;
+        size_t df_kv_bytes = 0;
         uint64_t last_used = 0;
         std::list<SnapKey>::iterator lru_it;
     };
@@ -376,7 +349,13 @@ private:
     void init_disk_tier();
     std::string make_tmp_path(const std::string& final_path);
     bool write_block_file(const Hash128& hash, const RawBuffer& data, std::string& out_final_path);
-    bool write_snapshot_file(const SnapKey& key, int tail_pages, const SwaSnapPayload& payload, std::string& out_final_path);
+    bool write_snapshot_file(
+        const SnapKey& key,
+        int tail_toks,
+        int32_t df_min_pos,
+        const SwaSnapPayload& payload,
+        std::string& out_final_path
+    );
     void write_manifest_unlocked(const std::vector<uint8_t>& manifest_bytes);
     std::vector<uint8_t> take_dirty_manifest_locked();
     void flush_manifest_locked();

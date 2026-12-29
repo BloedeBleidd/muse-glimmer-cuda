@@ -11,7 +11,7 @@ namespace mge {
 
 inline std::string default_model_root() {
     const char* env_root = std::getenv("MGE_MODEL_ROOT");
-    return (env_root && env_root[0]) ? std::string(env_root) : "/mnt/llm/models/muse-glimmer-1.5-30b";
+    return (env_root && env_root[0]) ? std::string(env_root) : "./models";
 }
 
 inline std::string default_model_dir() {
@@ -19,12 +19,15 @@ inline std::string default_model_dir() {
     return (env_dir && env_dir[0]) ? std::string(env_dir) : (default_model_root() + "/exl3-hq-4.00bpw");
 }
 
-inline std::string default_solospec_dir() {
-    return default_model_root() + "/solospec-mlx";
+inline std::string default_dflash2_dir() {
+    const char* env_dir = std::getenv("MGE_DFLASH2_DIR");
+    return (env_dir && env_dir[0]) ? std::string(env_dir) : (default_model_root() + "/dflash2-exl3-2.8bpw");
 }
 
-inline std::string default_mmproj_path() {
-    return default_model_root() + "/mmproj/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf";
+inline std::string default_vision_exl3_path() {
+    const char* env_path = std::getenv("MGE_VISION_EXL3");
+    return (env_path && env_path[0]) ? std::string(env_path)
+                                     : (default_model_root() + "/vision-exl3/model-vision-exl3.safetensors");
 }
 
 struct MuseGlimmerConfig {

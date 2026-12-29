@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common/config.hpp"
+#include "../kernels/exl3_common.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -10,16 +11,25 @@
 
 namespace mge {
 
+/**
+ * @brief Device-resident EXL3 linear projection metadata and weight pointers.
+ */
 struct Exl3Linear {
-    const uint16_t* trellis = nullptr;
+    const uint32_t* trellis = nullptr;
     const half* suh = nullptr;
     const half* svh = nullptr;
     int in_features = 0;
     int out_features_padded = 0;
-    int bits = 0;
-    bool half_k = false;
+    int w16 = 64;
+
+    kernels::Exl3LinearView view() const {
+        return {trellis, suh, svh, w16};
+    }
 };
 
+/**
+ * @brief Device pointers for one Muse Glimmer text decoder transformer layer.
+ */
 struct LayerWeights {
     const float* input_ln = nullptr;
     const float* post_attn_ln = nullptr;
@@ -37,6 +47,9 @@ struct LayerWeights {
     Exl3Linear mlp_down_proj;
 };
 
+/**
+ * @brief Owning container for GPU EXL3 decoder weights and CUDA-mapped pinned host embeddings.
+ */
 struct ModelWeights {
     std::vector<LayerWeights> layers;
     const float* final_norm = nullptr;
@@ -45,7 +58,8 @@ struct ModelWeights {
     void* gpu_pool = nullptr;
     size_t gpu_pool_bytes = 0;
 
-    __nv_bfloat16* embed_tokens_host = nullptr;
+    uint16_t* embed_tokens_host = nullptr;
+    const uint16_t* embed_tokens_dev = nullptr;
     size_t embed_tokens_bytes = 0;
 
     size_t skipped_vision_tensors = 0;
@@ -60,8 +74,8 @@ struct ModelWeights {
 };
 
 /**
- * @brief Loads EXL3 decoder weights to GPU and the BF16 embedding table to pinned host RAM.
- * @param model_dir Directory containing sharded `.safetensors` files and index metadata.
+ * @brief Loads EXL3 decoder weights into a contiguous GPU arena and BF16 embeddings into mapped pinned host RAM.
+ * @param model_dir Directory containing `.safetensors` files (sharded or single-shard).
  * @param cfg Parsed model architecture configuration controlling layer count and tensor shapes.
  * @return Owning `ModelWeights` structure; vision tensors are skipped automatically.
  */

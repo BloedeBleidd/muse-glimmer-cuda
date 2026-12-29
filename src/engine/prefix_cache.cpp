@@ -68,13 +68,13 @@ inline void hash_file_if_exists(Hash128& h, const std::filesystem::path& path) {
     }
 }
 
-constexpr uint64_t kDiskMagic = 0x4B56433145474D01ull;
-constexpr uint32_t kDiskVersion = 1;
+constexpr uint64_t kDiskMagic = 0x4B56433245474D02ull;
+constexpr uint32_t kDiskVersion = 2;
 constexpr uint32_t kDiskKindBlock = 1;
 constexpr uint32_t kDiskKindSnap = 2;
 
-constexpr uint64_t kLruManifestMagic = 0x4C52553145474D01ull;
-constexpr uint32_t kLruManifestVersion = 1;
+constexpr uint64_t kLruManifestMagic = 0x4C52553245474D02ull;
+constexpr uint32_t kLruManifestVersion = 2;
 
 struct DiskFileHeader {
     uint64_t magic = 0;
@@ -84,10 +84,12 @@ struct DiskFileHeader {
     uint64_t hash_lo = 0;
     uint64_t hash_hi = 0;
     int32_t n_snap = 0;
-    int32_t tail_pages = 0;
+    int32_t tail_toks = 0;
+    int32_t df_min_pos = 0;
+    uint32_t df_kv_bytes = 0;
     uint64_t payload_bytes = 0;
 };
-static_assert(sizeof(DiskFileHeader) == 56, "Unexpected DiskFileHeader size");
+static_assert(sizeof(DiskFileHeader) == 64, "Unexpected DiskFileHeader size");
 
 struct LruManifestHeader {
     uint64_t magic = 0;
@@ -168,42 +170,46 @@ int64_t mtime_ns(const struct stat& st) {
     return static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtim.tv_nsec);
 }
 
-constexpr size_t kCodesPageBytes = static_cast<size_t>(kv::kNumKvHeads) * kv::kPageSize * kv::kWordsPerHead * sizeof(uint32_t);
-constexpr size_t kParamsPageBytes = static_cast<size_t>(kv::kNumKvHeads) * kv::kPageSize * kv::kGroupsPerHead * sizeof(half2);
+constexpr size_t kQPosBytes = kv::HybridKvCache::kQWords * sizeof(uint32_t);
+constexpr size_t kSPosBytes = kv::HybridKvCache::kScales * sizeof(half);
 
-inline size_t arr_page_bytes(int arr) {
-    return (arr < 2) ? kCodesPageBytes : kParamsPageBytes;
+inline size_t arr_pos_bytes(int arr) {
+    return (arr < 2) ? kQPosBytes : kSPosBytes;
 }
 
 inline size_t arr_block_slice_bytes(int arr) {
-    return arr_page_bytes(arr) * PrefixCache::kPagesPerBlock;
+    return arr_pos_bytes(arr) * PrefixCache::kBlockTokens;
 }
 
-inline size_t arr_offset_in_block(int arr, int g) {
-    const size_t c_all = static_cast<size_t>(kv::kNumGlobalLayers) * arr_block_slice_bytes(0);
-    const size_t p_all = static_cast<size_t>(kv::kNumGlobalLayers) * arr_block_slice_bytes(2);
-    if (arr == 0) return static_cast<size_t>(g) * arr_block_slice_bytes(0);
-    if (arr == 1) return c_all + static_cast<size_t>(g) * arr_block_slice_bytes(1);
-    if (arr == 2) return 2 * c_all + static_cast<size_t>(g) * arr_block_slice_bytes(2);
-    return 2 * c_all + p_all + static_cast<size_t>(g) * arr_block_slice_bytes(3);
-}
-
-inline size_t arr_offset_in_tail(int arr, int g, int tail_pages) {
-    const size_t c_all = static_cast<size_t>(kv::kNumGlobalLayers) * tail_pages * kCodesPageBytes;
-    const size_t p_all = static_cast<size_t>(kv::kNumGlobalLayers) * tail_pages * kParamsPageBytes;
-    const size_t sb = static_cast<size_t>(tail_pages) * arr_page_bytes(arr);
+inline size_t arr_offset_in_span(int arr, int g, int n_toks) {
+    const size_t q_all = static_cast<size_t>(kFullLayers) * static_cast<size_t>(n_toks) * kQPosBytes;
+    const size_t s_all = static_cast<size_t>(kFullLayers) * static_cast<size_t>(n_toks) * kSPosBytes;
+    const size_t sb = static_cast<size_t>(n_toks) * arr_pos_bytes(arr);
     if (arr == 0) return static_cast<size_t>(g) * sb;
-    if (arr == 1) return c_all + static_cast<size_t>(g) * sb;
-    if (arr == 2) return 2 * c_all + static_cast<size_t>(g) * sb;
-    return 2 * c_all + p_all + static_cast<size_t>(g) * sb;
+    if (arr == 1) return q_all + static_cast<size_t>(g) * sb;
+    if (arr == 2) return 2 * q_all + static_cast<size_t>(g) * sb;
+    return 2 * q_all + s_all + static_cast<size_t>(g) * sb;
 }
 
-inline uint8_t* global_dev_ptr(const kv::KvCacheView& kv, int arr, int g, int start_page) {
-    const size_t page_off = static_cast<size_t>(g) * kv.max_pages + start_page;
-    if (arr == 0) return reinterpret_cast<uint8_t*>(kv.global_k_codes) + page_off * kCodesPageBytes;
-    if (arr == 1) return reinterpret_cast<uint8_t*>(kv.global_v_codes) + page_off * kCodesPageBytes;
-    if (arr == 2) return reinterpret_cast<uint8_t*>(kv.global_k_params) + page_off * kParamsPageBytes;
-    return reinterpret_cast<uint8_t*>(kv.global_v_params) + page_off * kParamsPageBytes;
+inline uint8_t* global_slice_ptr(
+    const kv::HybridKvCache& kv,
+    int arr,
+    int g,
+    int start_pos,
+    bool& is_device
+) {
+    const bool in_vram = (start_pos < kv.dev_ctx);
+    is_device = in_vram;
+    void* base = in_vram ? kv.d_full : kv.h_full;
+    const size_t cap = static_cast<size_t>(in_vram ? kv.dev_ctx : (kv.max_seq - kv.dev_ctx));
+    const size_t local_pos = static_cast<size_t>(in_vram ? start_pos : (start_pos - kv.dev_ctx));
+    const size_t q_total = static_cast<size_t>(kFullLayers) * cap * kQPosBytes;
+    const size_t s_total = static_cast<size_t>(kFullLayers) * cap * kSPosBytes;
+    uint8_t* p = static_cast<uint8_t*>(base);
+    if (arr == 0) return p + (static_cast<size_t>(g) * cap + local_pos) * kQPosBytes;
+    if (arr == 1) return p + q_total + (static_cast<size_t>(g) * cap + local_pos) * kQPosBytes;
+    if (arr == 2) return p + 2 * q_total + (static_cast<size_t>(g) * cap + local_pos) * kSPosBytes;
+    return p + 2 * q_total + s_total + (static_cast<size_t>(g) * cap + local_pos) * kSPosBytes;
 }
 
 }
@@ -250,13 +256,13 @@ uint64_t compute_model_fingerprint(const std::string& model_dir, const MuseGlimm
     mix128(h, kDiskMagic);
     mix128(h, kDiskVersion);
     mix128(h, PrefixCache::kBlockTokens);
-    mix128(h, kv::kNumLayers);
-    mix128(h, kv::kNumSwaLayers);
-    mix128(h, kv::kNumGlobalLayers);
-    mix128(h, kv::kSwaRingCap);
-    mix128(h, kv::kPageSize);
-    mix128(h, kv::kHeadDim);
-    mix128(h, kv::kNumKvHeads);
+    mix128(h, kLayers);
+    mix128(h, kSwaLayers);
+    mix128(h, kFullLayers);
+    mix128(h, kv::kSwaRing);
+    mix128(h, kHeadDim);
+    mix128(h, kKvHeads);
+    mix128(h, kv::HybridKvCache::kFullBytesPerPos);
 
     mix128(h, static_cast<uint64_t>(cfg.hidden_size));
     mix128(h, static_cast<uint64_t>(cfg.intermediate_size));
@@ -296,12 +302,12 @@ uint64_t compute_model_fingerprint(const std::string& model_dir, const MuseGlimm
 }
 
 size_t PrefixCache::global_block_bytes() {
-    return static_cast<size_t>(kv::kNumGlobalLayers) * 2 * (arr_block_slice_bytes(0) + arr_block_slice_bytes(2));
+    return static_cast<size_t>(kBlockTokens) * kv::HybridKvCache::kFullBytesPerPos;
 }
 
-size_t PrefixCache::swa_snapshot_bytes(int tail_pages) {
-    const size_t tail_b = static_cast<size_t>(kv::kNumGlobalLayers) * tail_pages * 2 * (kCodesPageBytes + kParamsPageBytes);
-    return kv::swa_pool_bytes() + tail_b;
+size_t PrefixCache::swa_snapshot_bytes(int tail_toks, size_t df_kv_bytes) {
+    const size_t tail_b = static_cast<size_t>(tail_toks) * kv::HybridKvCache::kFullBytesPerPos;
+    return kv::HybridKvCache::swa_pool_bytes() + tail_b + df_kv_bytes;
 }
 
 PrefixCache::PrefixCache(
@@ -336,7 +342,9 @@ struct PrefixCache::DiskPersistTask::Impl {
     bool persist_snap = false;
     bool has_snap = false;
     SnapKey skey{};
-    int tail_pages = 0;
+    int tail_toks = 0;
+    int32_t df_min_pos = 0;
+    size_t df_kv_bytes = 0;
     size_t snap_bytes = 0;
     std::shared_ptr<const SwaSnapPayload> snap_payload;
     std::vector<Hash128> bhashes;
@@ -479,12 +487,15 @@ void PrefixCache::init_disk_tier() {
         SnapKey key{};
         std::string path;
         size_t bytes = 0;
-        int tail_pages = 0;
+        int tail_toks = 0;
+        int32_t df_min_pos = 0;
+        size_t df_kv_bytes = 0;
         int64_t mtime = 0;
     };
     std::vector<ScannedBlock> found_blocks;
     std::vector<ScannedSnap> found_snaps;
     const size_t expected_blk_bytes = global_block_bytes();
+    const size_t df_snap_sz = DFlash2Drafter::kv_snapshot_bytes();
 
     auto scan_dir = [&](const fs::path& dir, uint32_t expected_kind, const char* ext) {
         std::error_code ec;
@@ -520,11 +531,13 @@ void PrefixCache::init_disk_tier() {
                     Hash128{hdr.hash_lo, hdr.hash_hi}, path_str, static_cast<size_t>(hdr.payload_bytes), mtime_ns(st)
                 });
             } else {
-                if (hdr.n_snap <= 0 || hdr.tail_pages < 0 || hdr.tail_pages > kPagesPerBlock) continue;
-                if (hdr.payload_bytes != swa_snapshot_bytes(hdr.tail_pages)) continue;
+                if (hdr.n_snap <= 0 || hdr.tail_toks < 0 || hdr.tail_toks >= kBlockTokens) continue;
+                if (hdr.df_kv_bytes != 0 && hdr.df_kv_bytes != df_snap_sz) continue;
+                if (hdr.payload_bytes != swa_snapshot_bytes(hdr.tail_toks, hdr.df_kv_bytes)) continue;
                 found_snaps.push_back(ScannedSnap{
                     SnapKey{hdr.n_snap, Hash128{hdr.hash_lo, hdr.hash_hi}},
-                    path_str, static_cast<size_t>(hdr.payload_bytes), hdr.tail_pages, mtime_ns(st)
+                    path_str, static_cast<size_t>(hdr.payload_bytes), hdr.tail_toks,
+                    hdr.df_min_pos, hdr.df_kv_bytes, mtime_ns(st)
                 });
             }
         }
@@ -625,7 +638,9 @@ void PrefixCache::init_disk_tier() {
             const auto& s = found_snaps[item.idx];
             if (disk_snapshots_.count(s.key)) continue;
             disk_snap_lru_.push_front(s.key);
-            disk_snapshots_.emplace(s.key, DiskSnapEntry{s.path, s.bytes, s.tail_pages, ts, disk_snap_lru_.begin()});
+            disk_snapshots_.emplace(
+                s.key,
+                DiskSnapEntry{s.path, s.bytes, s.tail_toks, s.df_min_pos, s.df_kv_bytes, ts, disk_snap_lru_.begin()});
             disk_used_bytes_ += s.bytes;
         }
     }
@@ -798,7 +813,8 @@ bool PrefixCache::write_block_file(const Hash128& hash, const RawBuffer& data, s
 
 bool PrefixCache::write_snapshot_file(
     const SnapKey& key,
-    int tail_pages,
+    int tail_toks,
+    int32_t df_min_pos,
     const SwaSnapPayload& payload,
     std::string& out_final_path
 ) {
@@ -815,13 +831,19 @@ bool PrefixCache::write_snapshot_file(
     hdr.hash_lo = key.hash.lo;
     hdr.hash_hi = key.hash.hi;
     hdr.n_snap = key.n_snap;
-    hdr.tail_pages = tail_pages;
-    hdr.payload_bytes = static_cast<uint64_t>(payload.swa_ring.size() + payload.tail_global.size());
+    hdr.tail_toks = tail_toks;
+    hdr.df_min_pos = df_min_pos;
+    hdr.df_kv_bytes = static_cast<uint32_t>(payload.df_kv.size());
+    hdr.payload_bytes = static_cast<uint64_t>(
+        payload.swa_ring.size() + payload.tail_global.size() + payload.df_kv.size());
 
     bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
               write_all_fd(fd, payload.swa_ring.data(), payload.swa_ring.size());
     if (ok && !payload.tail_global.empty()) {
         ok = write_all_fd(fd, payload.tail_global.data(), payload.tail_global.size());
+    }
+    if (ok && !payload.df_kv.empty()) {
+        ok = write_all_fd(fd, payload.df_kv.data(), payload.df_kv.size());
     }
     const bool closed_ok = (close(fd) == 0);
     if (!ok || !closed_ok) {
@@ -840,9 +862,11 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
     if (it == disk_snapshots_.end()) return false;
     const std::string path = it->second.path;
     const size_t expected_bytes = it->second.bytes;
-    const int expected_tail_pages = it->second.tail_pages;
-    const size_t swa_total = kv::swa_pool_bytes();
-    const size_t tail_bytes = expected_bytes - swa_total;
+    const int expected_tail_toks = it->second.tail_toks;
+    const int32_t expected_df_min_pos = it->second.df_min_pos;
+    const size_t expected_df_bytes = it->second.df_kv_bytes;
+    const size_t swa_total = kv::HybridKvCache::swa_pool_bytes();
+    const size_t tail_bytes = static_cast<size_t>(expected_tail_toks) * kv::HybridKvCache::kFullBytesPerPos;
 
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -856,17 +880,22 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
     auto pay = std::make_shared<SwaSnapPayload>();
     pay->swa_ring.allocate(swa_total);
     pay->tail_global.allocate(tail_bytes);
+    pay->df_kv.allocate(expected_df_bytes);
     DiskFileHeader hdr{};
     bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) &&
               hdr.magic == kDiskMagic && hdr.version == kDiskVersion &&
               hdr.kind == kDiskKindSnap &&
               (model_fingerprint_ == 0 || hdr.fingerprint == model_fingerprint_) &&
               hdr.hash_lo == key.hash.lo && hdr.hash_hi == key.hash.hi &&
-              hdr.n_snap == key.n_snap && hdr.tail_pages == expected_tail_pages &&
+              hdr.n_snap == key.n_snap && hdr.tail_toks == expected_tail_toks &&
+              hdr.df_min_pos == expected_df_min_pos && hdr.df_kv_bytes == expected_df_bytes &&
               hdr.payload_bytes == expected_bytes &&
               read_all_fd(fd, pay->swa_ring.data(), swa_total);
     if (ok && tail_bytes > 0) {
         ok = read_all_fd(fd, pay->tail_global.data(), tail_bytes);
+    }
+    if (ok && expected_df_bytes > 0) {
+        ok = read_all_fd(fd, pay->df_kv.data(), expected_df_bytes);
     }
     close(fd);
 
@@ -880,7 +909,9 @@ bool PrefixCache::load_snapshot_from_disk(const SnapKey& key, SwaSnapshot& out) 
     }
 
     out.key = key;
-    out.tail_pages = expected_tail_pages;
+    out.tail_toks = expected_tail_toks;
+    out.df_min_pos = expected_df_min_pos;
+    out.df_kv_bytes = expected_df_bytes;
     out.bytes = expected_bytes;
     out.payload = std::move(pay);
 
@@ -899,7 +930,9 @@ void PrefixCache::flush_to_disk() {
         std::shared_ptr<const RawBuffer> bdata;
         size_t bytes = 0;
         SnapKey skey{};
-        int tail_pages = 0;
+        int tail_toks = 0;
+        int32_t df_min_pos = 0;
+        size_t df_kv_bytes = 0;
         std::shared_ptr<const SwaSnapPayload> spay;
     };
     std::lock_guard<std::mutex> dlk(disk_io_mu_);
@@ -908,10 +941,11 @@ void PrefixCache::flush_to_disk() {
         std::lock_guard<std::mutex> lk(mu_);
         items.reserve(blocks_.size() + snapshots_.size());
         for (const auto& [h, blk] : blocks_) {
-            items.push_back(RamItem{blk.last_used, false, h, blk.data, blk.bytes, {}, 0, nullptr});
+            items.push_back(RamItem{blk.last_used, false, h, blk.data, blk.bytes, {}, 0, 0, 0, nullptr});
         }
         for (const auto& [k, sn] : snapshots_) {
-            items.push_back(RamItem{sn.last_used, true, {}, nullptr, sn.bytes, k, sn.tail_pages, sn.payload});
+            items.push_back(RamItem{sn.last_used, true, {}, nullptr, sn.bytes, k, sn.tail_toks,
+                                    sn.df_min_pos, sn.df_kv_bytes, sn.payload});
         }
     }
     std::sort(items.begin(), items.end(), [](const RamItem& a, const RamItem& b) {
@@ -973,7 +1007,7 @@ void PrefixCache::flush_to_disk() {
             }
             if (already || !item.spay) continue;
             std::string final_path;
-            if (!write_snapshot_file(item.skey, item.tail_pages, *item.spay, final_path)) continue;
+            if (!write_snapshot_file(item.skey, item.tail_toks, item.df_min_pos, *item.spay, final_path)) continue;
             std::vector<std::string> to_unlink;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -987,7 +1021,10 @@ void PrefixCache::flush_to_disk() {
                     if (disk_used_bytes_ + item.bytes <= disk_max_bytes_) {
                         const uint64_t ts = ++disk_lru_clock_;
                         disk_snap_lru_.push_front(item.skey);
-                        disk_snapshots_.emplace(item.skey, DiskSnapEntry{final_path, item.bytes, item.tail_pages, ts, disk_snap_lru_.begin()});
+                        disk_snapshots_.emplace(
+                            item.skey,
+                            DiskSnapEntry{final_path, item.bytes, item.tail_toks, item.df_min_pos,
+                                          item.df_kv_bytes, ts, disk_snap_lru_.begin()});
                         disk_used_bytes_ += item.bytes;
                         ++disk_writes_;
                         disk_manifest_dirty_ = true;
@@ -1112,15 +1149,11 @@ PrefixCache::PrefixMatch PrefixCache::find_best_prefix(
     snap_lens.reserve(snapshots_.size() + disk_snapshots_.size());
     for (const auto& [sk, sn] : snapshots_) {
         (void)sn;
-        if (sk.n_snap > 0 && sk.n_snap <= max_restore) {
-            snap_lens.push_back(sk.n_snap);
-        }
+        if (sk.n_snap > 0 && sk.n_snap <= max_restore) snap_lens.push_back(sk.n_snap);
     }
     for (const auto& [sk, sn] : disk_snapshots_) {
         (void)sn;
-        if (sk.n_snap > 0 && sk.n_snap <= max_restore) {
-            snap_lens.push_back(sk.n_snap);
-        }
+        if (sk.n_snap > 0 && sk.n_snap <= max_restore) snap_lens.push_back(sk.n_snap);
     }
     if (snap_lens.empty()) return out;
 
@@ -1147,9 +1180,7 @@ PrefixCache::PrefixMatch PrefixCache::find_best_prefix(
                 }
             }
             const int len = i + 1;
-            if (len % kBlockTokens == 0) {
-                out.bhashes.push_back(h);
-            }
+            if (len % kBlockTokens == 0) out.bhashes.push_back(h);
             if (next_snap < snap_lens.size() && len == snap_lens[next_snap]) {
                 snap_hashes[next_snap] = h;
                 ++next_snap;
@@ -1237,9 +1268,7 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
         std::vector<int> missing_disk_b;
         missing_disk_b.reserve(restore_blocks);
         for (int b = restore_blocks - 1; b >= 0; --b) {
-            if (blocks_.count(bhashes[b]) == 0) {
-                missing_disk_b.push_back(b);
-            }
+            if (blocks_.count(bhashes[b]) == 0) missing_disk_b.push_back(b);
         }
         if (!missing_disk_b.empty()) {
             used_disk = true;
@@ -1342,7 +1371,8 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
 
             ensure_dma_buffers();
             cudaStream_t stream = engine.stream();
-            const kv::KvCacheView& kv = engine.kv_view();
+            const kv::HybridKvCache& kv = engine.kv_cache();
+            const int dev_blocks = kv.dev_ctx / kBlockTokens;
 
             int slot = 0;
             bool slot_busy[2] = {false, false};
@@ -1366,75 +1396,127 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
                     }
                 }
 
-                for (int arr = 0; arr < 4; ++arr) {
-                    const size_t sb = arr_block_slice_bytes(arr);
-                    const int max_b_per_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
-                    for (int b0 = 0; b0 < restore_blocks; b0 += max_b_per_chunk) {
-                        const int b_cnt = std::min(max_b_per_chunk, restore_blocks - b0);
-                        const size_t xfer_b = static_cast<size_t>(b_cnt) * sb;
-                        for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                            wait_slot(slot);
-                            const size_t src_off = arr_offset_in_block(arr, g);
-                            uint8_t* dst_stage = dma_buf_[slot];
-                            if (b_cnt >= 8 && sb >= 65536) {
-                                copy_pool_->run([&](int w) {
-                                    const int bi0 = (b_cnt * w) / 4;
-                                    const int bi1 = (b_cnt * (w + 1)) / 4;
-                                    for (int bi = bi0; bi < bi1; ++bi) {
+                const int vram_blocks = std::min(restore_blocks, dev_blocks);
+                if (vram_blocks > 0) {
+                    for (int arr = 0; arr < 4; ++arr) {
+                        const size_t sb = arr_block_slice_bytes(arr);
+                        const int max_b_per_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
+                        for (int b0 = 0; b0 < vram_blocks; b0 += max_b_per_chunk) {
+                            const int b_cnt = std::min(max_b_per_chunk, vram_blocks - b0);
+                            const size_t xfer_b = static_cast<size_t>(b_cnt) * sb;
+                            for (int g = 0; g < kFullLayers; ++g) {
+                                wait_slot(slot);
+                                const size_t src_off = arr_offset_in_span(arr, g, kBlockTokens);
+                                uint8_t* dst_stage = dma_buf_[slot];
+                                if (b_cnt >= 8 && sb >= 65536) {
+                                    copy_pool_->run([&](int w) {
+                                        const int bi0 = (b_cnt * w) / 4;
+                                        const int bi1 = (b_cnt * (w + 1)) / 4;
+                                        for (int bi = bi0; bi < bi1; ++bi) {
+                                            std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
+                                                        bptrs[b0 + bi]->data->data() + src_off, sb);
+                                        }
+                                    });
+                                } else {
+                                    for (int bi = 0; bi < b_cnt; ++bi) {
                                         std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
                                                     bptrs[b0 + bi]->data->data() + src_off, sb);
                                     }
-                                });
-                            } else {
-                                for (int bi = 0; bi < b_cnt; ++bi) {
-                                    std::memcpy(dst_stage + static_cast<size_t>(bi) * sb,
-                                                bptrs[b0 + bi]->data->data() + src_off, sb);
+                                }
+                                bool is_dev = true;
+                                uint8_t* d_dst = global_slice_ptr(kv, arr, g, b0 * kBlockTokens, is_dev);
+                                CUDA_CHECK(cudaMemcpyAsync(d_dst, dst_stage, xfer_b, cudaMemcpyHostToDevice, stream));
+                                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                                slot_busy[slot] = true;
+                                slot ^= 1;
+                            }
+                        }
+                    }
+                }
+
+                if (restore_blocks > dev_blocks) {
+                    const int host_b_cnt = restore_blocks - dev_blocks;
+                    copy_pool_->run([&](int w) {
+                        for (int bi = w; bi < host_b_cnt; bi += 4) {
+                            const int b = dev_blocks + bi;
+                            const uint8_t* src = bptrs[b]->data->data();
+                            for (int arr = 0; arr < 4; ++arr) {
+                                const size_t sb = arr_block_slice_bytes(arr);
+                                for (int g = 0; g < kFullLayers; ++g) {
+                                    bool is_dev = false;
+                                    uint8_t* dst = global_slice_ptr(kv, arr, g, b * kBlockTokens, is_dev);
+                                    std::memcpy(dst, src + arr_offset_in_span(arr, g, kBlockTokens), sb);
                                 }
                             }
-                            uint8_t* d_dst = global_dev_ptr(kv, arr, g, b0 * kPagesPerBlock);
-                            CUDA_CHECK(cudaMemcpyAsync(d_dst, dst_stage, xfer_b, cudaMemcpyHostToDevice, stream));
-                            CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                            slot_busy[slot] = true;
-                            slot ^= 1;
+                        }
+                    });
+                }
+            }
+
+            const size_t swa_one = kv::HybridKvCache::swa_half_elems() * sizeof(half);
+            const uint8_t* swa_src = best_snap->payload->swa_ring.data();
+            for (int side = 0; side < 2; ++side) {
+                uint8_t* d_dst = reinterpret_cast<uint8_t*>(side == 0 ? kv.d_swa_k : kv.d_swa_v);
+                const uint8_t* src_side = swa_src + static_cast<size_t>(side) * swa_one;
+                for (size_t off = 0; off < swa_one; off += kDmaBufBytes) {
+                    const size_t chunk = std::min(kDmaBufBytes, swa_one - off);
+                    wait_slot(slot);
+                    std::memcpy(dma_buf_[slot], src_side + off, chunk);
+                    CUDA_CHECK(cudaMemcpyAsync(d_dst + off, dma_buf_[slot], chunk, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                    slot_busy[slot] = true;
+                    slot ^= 1;
+                }
+            }
+
+            if (best_snap->tail_toks > 0) {
+                const int tt = best_snap->tail_toks;
+                const int start_pos = restore_blocks * kBlockTokens;
+                bool is_dev = false;
+                (void)global_slice_ptr(kv, 0, 0, start_pos, is_dev);
+                if (is_dev) {
+                    wait_slot(slot);
+                    size_t stage_off = 0;
+                    for (int arr = 0; arr < 4; ++arr) {
+                        const size_t sb = static_cast<size_t>(tt) * arr_pos_bytes(arr);
+                        for (int g = 0; g < kFullLayers; ++g) {
+                            const size_t src_off = arr_offset_in_span(arr, g, tt);
+                            std::memcpy(dma_buf_[slot] + stage_off, best_snap->payload->tail_global.data() + src_off, sb);
+                            bool dflag = true;
+                            uint8_t* d_dst = global_slice_ptr(kv, arr, g, start_pos, dflag);
+                            CUDA_CHECK(cudaMemcpyAsync(d_dst, dma_buf_[slot] + stage_off, sb, cudaMemcpyHostToDevice, stream));
+                            stage_off += sb;
+                        }
+                    }
+                    CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                    slot_busy[slot] = true;
+                    slot ^= 1;
+                } else {
+                    for (int arr = 0; arr < 4; ++arr) {
+                        const size_t sb = static_cast<size_t>(tt) * arr_pos_bytes(arr);
+                        for (int g = 0; g < kFullLayers; ++g) {
+                            bool dflag = false;
+                            uint8_t* dst = global_slice_ptr(kv, arr, g, start_pos, dflag);
+                            std::memcpy(dst, best_snap->payload->tail_global.data() + arr_offset_in_span(arr, g, tt), sb);
                         }
                     }
                 }
             }
 
-            const size_t swa_total = kv::swa_pool_bytes();
-            uint8_t* d_swa = static_cast<uint8_t*>(engine.kv_swa_pool_ptr());
-            for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
-                const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
+            if (!best_snap->payload->df_kv.empty() &&
+                best_snap->payload->df_kv.size() == DFlash2Drafter::kv_snapshot_bytes()) {
                 wait_slot(slot);
-                std::memcpy(dma_buf_[slot], best_snap->payload->swa_ring.data() + off, chunk);
-                CUDA_CHECK(cudaMemcpyAsync(d_swa + off, dma_buf_[slot], chunk, cudaMemcpyHostToDevice, stream));
+                std::memcpy(dma_buf_[slot], best_snap->payload->df_kv.data(), best_snap->payload->df_kv.size());
+                engine.import_df_kv(dma_buf_[slot], best_snap->df_min_pos, stream);
                 CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
                 slot_busy[slot] = true;
                 slot ^= 1;
+            } else {
+                engine.set_df_min_pos(restore_len);
             }
 
-            if (best_snap->tail_pages > 0) {
-                const int tp = best_snap->tail_pages;
-                const int start_page = restore_blocks * kPagesPerBlock;
-                wait_slot(slot);
-                size_t stage_off = 0;
-                for (int arr = 0; arr < 4; ++arr) {
-                    const size_t sb = static_cast<size_t>(tp) * arr_page_bytes(arr);
-                    for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                        const size_t src_off = arr_offset_in_tail(arr, g, tp);
-                        std::memcpy(dma_buf_[slot] + stage_off, best_snap->payload->tail_global.data() + src_off, sb);
-                        uint8_t* d_dst = global_dev_ptr(kv, arr, g, start_page);
-                        CUDA_CHECK(cudaMemcpyAsync(d_dst, dma_buf_[slot] + stage_off, sb, cudaMemcpyHostToDevice, stream));
-                        stage_off += sb;
-                    }
-                }
-                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                slot_busy[slot] = true;
-                slot ^= 1;
-            }
-
-            CUDA_CHECK(cudaStreamSynchronize(stream));
             engine.set_committed_len(restore_len);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
 
             if (snap_in_ram) {
                 auto sit = snapshots_.find(best_key);
@@ -1496,9 +1578,7 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
                         disk_manifest_dirty_ = true;
                     }
                 }
-                if (used_disk) {
-                    flush_manifest_after = true;
-                }
+                if (used_disk) flush_manifest_after = true;
             }
 
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -1514,9 +1594,7 @@ PrefixRestoreResult PrefixCache::restore_best_prefix(
 
     if (flush_manifest_after && disk_enabled()) {
         std::unique_lock<std::mutex> dlk(disk_io_mu_, std::try_to_lock);
-        if (dlk.owns_lock()) {
-            flush_manifest_locked();
-        }
+        if (dlk.owns_lock()) flush_manifest_locked();
     }
     return res;
 }
@@ -1532,9 +1610,7 @@ double PrefixCache::stage_save_state(
 ) {
     if (out_task) out_task->impl.reset();
     const int n_snap = engine.committed_len();
-    if (n_snap <= 0 || n_snap > static_cast<int>(tokens.size())) {
-        return 0.0;
-    }
+    if (n_snap <= 0 || n_snap > static_cast<int>(tokens.size())) return 0.0;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
@@ -1575,7 +1651,8 @@ double PrefixCache::stage_save_state(
     if (!missing.empty() || need_snap) {
         ensure_dma_buffers();
         cudaStream_t stream = engine.stream();
-        const kv::KvCacheView& kv = engine.kv_view();
+        const kv::HybridKvCache& kv = engine.kv_cache();
+        const int dev_blocks = kv.dev_ctx / kBlockTokens;
 
         struct PendingD2H {
             bool active = false;
@@ -1611,42 +1688,67 @@ double PrefixCache::stage_save_state(
             size_t mi = 0;
             while (mi < missing.size()) {
                 int run_start = missing[mi];
+                const bool start_vram = (run_start < dev_blocks);
                 size_t mi_end = mi + 1;
-                while (mi_end < missing.size() && missing[mi_end] == missing[mi_end - 1] + 1) {
+                while (mi_end < missing.size() &&
+                       missing[mi_end] == missing[mi_end - 1] + 1 &&
+                       (missing[mi_end] < dev_blocks) == start_vram) {
                     ++mi_end;
                 }
                 runs.emplace_back(run_start, static_cast<int>(mi_end - mi));
                 mi = mi_end;
             }
+            bool synced_for_host = false;
             for (int ri = static_cast<int>(runs.size()) - 1; ri >= 0; --ri) {
                 const int run_start = runs[ri].first;
                 const int run_cnt = runs[ri].second;
+                const bool in_vram = (run_start < dev_blocks);
                 std::vector<std::shared_ptr<RawBuffer>> new_bufs(run_cnt);
                 for (int r = 0; r < run_cnt; ++r) {
                     new_bufs[r] = std::make_shared<RawBuffer>();
                     new_bufs[r]->allocate(blk_bytes);
                 }
-                for (int arr = 0; arr < 4; ++arr) {
-                    const size_t sb = arr_block_slice_bytes(arr);
-                    const int max_b_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
-                    for (int r0 = 0; r0 < run_cnt; r0 += max_b_chunk) {
-                        const int r_cnt = std::min(max_b_chunk, run_cnt - r0);
-                        const size_t xfer_b = static_cast<size_t>(r_cnt) * sb;
-                        for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                            drain_slot(slot);
-                            const uint8_t* d_src = global_dev_ptr(kv, arr, g, (run_start + r0) * kPagesPerBlock);
-                            CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, xfer_b, cudaMemcpyDeviceToHost, stream));
-                            CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                            pending[slot] = PendingD2H{
-                                true, PendingD2H::Kind::Blocks,
-                                &new_bufs, r0, r_cnt, sb, arr_offset_in_block(arr, g), nullptr, 0
-                            };
-                            slot ^= 1;
+                if (in_vram) {
+                    for (int arr = 0; arr < 4; ++arr) {
+                        const size_t sb = arr_block_slice_bytes(arr);
+                        const int max_b_chunk = std::max(1, static_cast<int>(kDmaBufBytes / sb));
+                        for (int r0 = 0; r0 < run_cnt; r0 += max_b_chunk) {
+                            const int r_cnt = std::min(max_b_chunk, run_cnt - r0);
+                            const size_t xfer_b = static_cast<size_t>(r_cnt) * sb;
+                            for (int g = 0; g < kFullLayers; ++g) {
+                                drain_slot(slot);
+                                bool is_dev = true;
+                                const uint8_t* d_src = global_slice_ptr(kv, arr, g, (run_start + r0) * kBlockTokens, is_dev);
+                                CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, xfer_b, cudaMemcpyDeviceToHost, stream));
+                                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                                pending[slot] = PendingD2H{
+                                    true, PendingD2H::Kind::Blocks,
+                                    &new_bufs, r0, r_cnt, sb, arr_offset_in_span(arr, g, kBlockTokens), nullptr, 0
+                                };
+                                slot ^= 1;
+                            }
+                        }
+                    }
+                    drain_slot(0);
+                    drain_slot(1);
+                } else {
+                    if (!synced_for_host) {
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        synced_for_host = true;
+                    }
+                    for (int r = 0; r < run_cnt; ++r) {
+                        const int b = run_start + r;
+                        uint8_t* dst = new_bufs[r]->data();
+                        for (int arr = 0; arr < 4; ++arr) {
+                            const size_t sb = arr_block_slice_bytes(arr);
+                            for (int g = 0; g < kFullLayers; ++g) {
+                                bool is_dev = false;
+                                const uint8_t* src = global_slice_ptr(kv, arr, g, b * kBlockTokens, is_dev);
+                                std::memcpy(dst + arr_offset_in_span(arr, g, kBlockTokens), src, sb);
+                            }
                         }
                     }
                 }
-                drain_slot(0);
-                drain_slot(1);
                 for (int r = run_cnt - 1; r >= 0; --r) {
                     GlobalBlock gb;
                     gb.hash = bhashes[run_start + r];
@@ -1669,52 +1771,84 @@ double PrefixCache::stage_save_state(
 
         if (need_snap) {
             const int tail_toks = n_snap % kBlockTokens;
-            const int tail_pages = (tail_toks + kv::kPageSize - 1) / kv::kPageSize;
-            const size_t snap_bytes = swa_snapshot_bytes(tail_pages);
+            const size_t df_kv_b = DFlash2Drafter::kv_snapshot_bytes();
+            const size_t snap_bytes = swa_snapshot_bytes(tail_toks, df_kv_b);
             const bool fits_ram = (snap_bytes <= max_bytes_);
             if (fits_ram || need_disk_snap) {
                 auto pay = std::make_shared<SwaSnapPayload>();
-                const size_t swa_total = kv::swa_pool_bytes();
-                pay->swa_ring.allocate(swa_total);
-                const uint8_t* d_swa = static_cast<const uint8_t*>(engine.kv_swa_pool_ptr());
-                for (size_t off = 0; off < swa_total; off += kDmaBufBytes) {
-                    const size_t chunk = std::min(kDmaBufBytes, swa_total - off);
+                const size_t swa_one = kv::HybridKvCache::swa_half_elems() * sizeof(half);
+                pay->swa_ring.allocate(2 * swa_one);
+                for (int side = 0; side < 2; ++side) {
+                    const uint8_t* d_src = reinterpret_cast<const uint8_t*>(side == 0 ? kv.d_swa_k : kv.d_swa_v);
+                    uint8_t* dst_side = pay->swa_ring.data() + static_cast<size_t>(side) * swa_one;
+                    for (size_t off = 0; off < swa_one; off += kDmaBufBytes) {
+                        const size_t chunk = std::min(kDmaBufBytes, swa_one - off);
+                        drain_slot(slot);
+                        CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src + off, chunk, cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                        pending[slot] = PendingD2H{
+                            true, PendingD2H::Kind::Contig,
+                            nullptr, 0, 0, 0, 0, dst_side + off, chunk
+                        };
+                        slot ^= 1;
+                    }
+                }
+
+                if (tail_toks > 0) {
+                    const size_t tail_bytes = static_cast<size_t>(tail_toks) * kv::HybridKvCache::kFullBytesPerPos;
+                    pay->tail_global.allocate(tail_bytes);
+                    const int start_pos = full_blocks * kBlockTokens;
+                    bool is_dev = false;
+                    (void)global_slice_ptr(kv, 0, 0, start_pos, is_dev);
+                    if (is_dev) {
+                        for (int arr = 0; arr < 4; ++arr) {
+                            const size_t sb = static_cast<size_t>(tail_toks) * arr_pos_bytes(arr);
+                            for (int g = 0; g < kFullLayers; ++g) {
+                                drain_slot(slot);
+                                bool dflag = true;
+                                const uint8_t* d_src = global_slice_ptr(kv, arr, g, start_pos, dflag);
+                                const size_t dst_off = arr_offset_in_span(arr, g, tail_toks);
+                                CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, sb, cudaMemcpyDeviceToHost, stream));
+                                CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
+                                pending[slot] = PendingD2H{
+                                    true, PendingD2H::Kind::Contig,
+                                    nullptr, 0, 0, 0, 0, pay->tail_global.data() + dst_off, sb
+                                };
+                                slot ^= 1;
+                            }
+                        }
+                    } else {
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        for (int arr = 0; arr < 4; ++arr) {
+                            const size_t sb = static_cast<size_t>(tail_toks) * arr_pos_bytes(arr);
+                            for (int g = 0; g < kFullLayers; ++g) {
+                                bool dflag = false;
+                                const uint8_t* src = global_slice_ptr(kv, arr, g, start_pos, dflag);
+                                std::memcpy(pay->tail_global.data() + arr_offset_in_span(arr, g, tail_toks), src, sb);
+                            }
+                        }
+                    }
+                }
+
+                if (df_kv_b > 0) {
+                    pay->df_kv.allocate(df_kv_b);
                     drain_slot(slot);
-                    CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_swa + off, chunk, cudaMemcpyDeviceToHost, stream));
+                    engine.export_df_kv(dma_buf_[slot], stream);
                     CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
                     pending[slot] = PendingD2H{
                         true, PendingD2H::Kind::Contig,
-                        nullptr, 0, 0, 0, 0, pay->swa_ring.data() + off, chunk
+                        nullptr, 0, 0, 0, 0, pay->df_kv.data(), df_kv_b
                     };
                     slot ^= 1;
-                }
-
-                if (tail_pages > 0) {
-                    const size_t tail_bytes = snap_bytes - swa_total;
-                    pay->tail_global.allocate(tail_bytes);
-                    const int start_page = full_blocks * kPagesPerBlock;
-                    for (int arr = 0; arr < 4; ++arr) {
-                        const size_t sb = static_cast<size_t>(tail_pages) * arr_page_bytes(arr);
-                        for (int g = 0; g < kv::kNumGlobalLayers; ++g) {
-                            drain_slot(slot);
-                            const uint8_t* d_src = global_dev_ptr(kv, arr, g, start_page);
-                            const size_t dst_off = arr_offset_in_tail(arr, g, tail_pages);
-                            CUDA_CHECK(cudaMemcpyAsync(dma_buf_[slot], d_src, sb, cudaMemcpyDeviceToHost, stream));
-                            CUDA_CHECK(cudaEventRecord(dma_ev_[slot], stream));
-                            pending[slot] = PendingD2H{
-                                true, PendingD2H::Kind::Contig,
-                                nullptr, 0, 0, 0, 0, pay->tail_global.data() + dst_off, sb
-                            };
-                            slot ^= 1;
-                        }
-                    }
                 }
                 drain_slot(0);
                 drain_slot(1);
 
                 SwaSnapshot sn;
                 sn.key = skey;
-                sn.tail_pages = tail_pages;
+                sn.tail_toks = tail_toks;
+                sn.df_min_pos = engine.df_min_pos();
+                sn.df_kv_bytes = df_kv_b;
                 sn.payload = std::move(pay);
                 sn.bytes = snap_bytes;
                 if (fits_ram) {
@@ -1760,9 +1894,7 @@ double PrefixCache::stage_save_state(
         if (persist_blocks_to_disk) {
             std::unordered_map<Hash128, const GlobalBlock*, Hash128Hasher> unstored_map;
             unstored_map.reserve(unstored_blks.size());
-            for (const auto& ub : unstored_blks) {
-                unstored_map[ub.hash] = &ub;
-            }
+            for (const auto& ub : unstored_blks) unstored_map[ub.hash] = &ub;
             for (int b = full_blocks - 1; b >= 0; --b) {
                 const Hash128& h = bhashes[b];
                 if (disk_blocks_.count(h)) continue;
@@ -1783,13 +1915,17 @@ double PrefixCache::stage_save_state(
             impl->has_snap = true;
             if (!disk_snapshots_.count(skey)) {
                 if (unstored_snap && unstored_snap->payload) {
-                    impl->tail_pages = unstored_snap->tail_pages;
+                    impl->tail_toks = unstored_snap->tail_toks;
+                    impl->df_min_pos = unstored_snap->df_min_pos;
+                    impl->df_kv_bytes = unstored_snap->df_kv_bytes;
                     impl->snap_bytes = unstored_snap->bytes;
                     impl->snap_payload = unstored_snap->payload;
                 } else {
                     auto sit = snapshots_.find(skey);
                     if (sit != snapshots_.end() && sit->second.payload) {
-                        impl->tail_pages = sit->second.tail_pages;
+                        impl->tail_toks = sit->second.tail_toks;
+                        impl->df_min_pos = sit->second.df_min_pos;
+                        impl->df_kv_bytes = sit->second.df_kv_bytes;
                         impl->snap_bytes = sit->second.bytes;
                         impl->snap_payload = sit->second.payload;
                     }
@@ -1830,7 +1966,7 @@ void PrefixCache::persist_staged(DiskPersistTask&& task) {
         }
         if (!already) {
             std::string final_path;
-            if (write_snapshot_file(impl->skey, impl->tail_pages, *impl->snap_payload, final_path)) {
+            if (write_snapshot_file(impl->skey, impl->tail_toks, impl->df_min_pos, *impl->snap_payload, final_path)) {
                 std::vector<std::string> to_unlink;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -1841,7 +1977,8 @@ void PrefixCache::persist_staged(DiskPersistTask&& task) {
                             disk_snap_lru_.push_front(impl->skey);
                             disk_snapshots_.emplace(
                                 impl->skey,
-                                DiskSnapEntry{final_path, impl->snap_bytes, impl->tail_pages, ts, disk_snap_lru_.begin()});
+                                DiskSnapEntry{final_path, impl->snap_bytes, impl->tail_toks, impl->df_min_pos,
+                                              impl->df_kv_bytes, ts, disk_snap_lru_.begin()});
                             disk_used_bytes_ += impl->snap_bytes;
                             ++disk_writes_;
                             disk_manifest_dirty_ = true;
